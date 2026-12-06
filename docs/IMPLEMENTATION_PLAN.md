@@ -200,8 +200,19 @@ was reproduced and then fixed in the core: an acknowledgement covering a
 still-pending wait is now refused after the queue drive. Bounds, state counts and gaps
 are in [CORRECTNESS.md](CORRECTNESS.md#p6-model-checking). Four nightly runs
 (`./bin/just test-model-deep`, 5.7M to 24.7M states, under 8 minutes and 10 GB
-each) combine the fault budgets and add Renew; all pass. Singleflight, session
-expiry and capacity, and multi-waiter FIFO order remain unmodelled.
+each) combine the fault budgets and add Renew; all pass.
+
+Gaps closed 2026-12-06: W2 (two waiters on a lock and on a capacity-2
+semaphore), SE3 and session expiry (sessions opened in the run against
+pre-filled capacity, the owner reopening, a clock jump to the next session
+expiry, and a run that fills the request window), SF1 to SF3 (the real
+singleflight authority through its fill deadline and recovery window), and Renew
+in a bounded run. Each new property catches a broken variant; no new core
+finding. The bounded suite now takes about 55 seconds. A scheduled workflow
+(`.github/workflows/nightly-model.yml`) runs the nightly configurations; it is
+unverified until it runs on GitHub. Still unmodelled: more than two waiters,
+several resources, the eight-second unary hold, and session expiry between the
+jump's endpoints. See [CORRECTNESS.md](CORRECTNESS.md#p6-model-checking).
 
 **Acceptance:** a bounded configuration runs in CI and a deeper one runs nightly.
 Every counterexample found becomes a deterministic regression test. Record state

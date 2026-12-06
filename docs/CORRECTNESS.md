@@ -13,7 +13,7 @@ cite them, so retire an ID rather than reuse it.
 | Label | Meaning |
 | --- | --- |
 | **Model** | A bounded native Rust exploration checks one authority's transitions against an independent model, for every event sequence up to a fixed depth. No concurrent clients or network. |
-| **Multi-actor** | Checked by the P6 Stateright model: two or three clients, an unordered network that drops and duplicates, clock advances and a regression, all around the unchanged core. Exhaustive within the bounds in [P6 model checking](#p6-model-checking), not beyond them. |
+| **Multi-actor** | Checked by the P6 Stateright model: one to four clients, an unordered network that drops and duplicates, clock advances and a regression, all around the unchanged core. Exhaustive within the bounds in [P6 model checking](#p6-model-checking), not beyond them. |
 | **Local** | Exercised against the compiled Wasm Worker on local workerd and SQLite, including controlled interleavings, injected faults and process restarts. |
 | **Staging** | Observed on Cloudflare staging in a bounded scenario. One origin and small load. Not general hosted availability. |
 | **Unverified** | Intended but not established by any test, or depends on a platform behavior Pintle has not tested. |
@@ -62,7 +62,10 @@ because capacity is reserved for it (SE3).
 prepared requests unchanged, and finish recovery before the session expires.
 
 **What can still go wrong:** "not found" from a status query does not prove the
-request will never commit (N3). Recovery history is bounded (N4).
+request will never commit (N3). Recovery history is bounded (N4). The reserved
+capacity is one session slot per resource: if your client loses track of every
+session it opened while all 16 slots are taken, it cannot release until the lease
+expires.
 
 ### Waiting
 
@@ -172,16 +175,16 @@ properties. They are kept for traceability; this document is the summary.
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **SE1** | An attempt that was acknowledged, or whose session expired, never executes again. It fails explicitly. | Multi-actor ([P6](#p6-model-checking)) for acknowledged attempts (no session expires within the bounds); Model; Local (`TestSessionDeterministic`, `TestSessionSDK`) | |
+| **SE1** | An attempt that was acknowledged, or whose session expired, never executes again. It fails explicitly. | Multi-actor ([P6](#p6-model-checking)), for acknowledged attempts and, through the [session expiry abstraction](#session-capacity-and-expiry), for attempts arriving after their session expired; Model; Local (`TestSessionDeterministic`, `TestSessionSDK`) | |
 | **SE2** | Acknowledgement cannot skip an unexecuted sequence, or one whose wait was still pending when the acknowledgement arrived, and never releases ownership. An acknowledgement refused this way still lets the queue progress, and the waiter recovers any resulting grant. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestSessionDeterministic`); deterministic regression for [P6-1](#p6-1-an-acknowledgement-racing-a-queue-grant-discarded-the-grant-fixed) | |
-| **SE3** | Session capacity always leaves room for the current owner to release. One of 16 session slots and the last of 32 window positions are reserved for that. | Model; Local (`TestSessionDeterministic`); Staging (session limit and release reservation) | I10 |
+| **SE3** | Session capacity always leaves room for the current owner to release. One of 16 session slots and the last of 32 window positions are reserved for that. | Multi-actor ([P6](#session-capacity-and-expiry)), judged per subject; Model; Local (`TestSessionDeterministic`); Staging (session limit and release reservation) | I10 |
 
 ## Waiting
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
 | **W1** | No lost wake-up: a waiter registered against a state that changes concurrently is still considered for the next grant. | Multi-actor ([P6](#p6-model-checking)): no transaction ends with an eligible waiter on a free slot, and while one exists the adapter's alarm is due; Model ([waiting](../crates/core/tests/waiting.rs)); Local (`TestP2Deterministic`, `TestMutexSchedules`) | I6 |
-| **W2** | Waiters are granted in FIFO order, and `TryAcquire` cannot take a slot ahead of an eligible waiter. | Model (two-waiter); Local (`TestP2Deterministic`, `TestP4SemaphoreSchedules`) | |
+| **W2** | Waiters are granted in FIFO order, and `TryAcquire` cannot take a slot ahead of an eligible waiter. | Multi-actor ([P6](#p6-model-checking)), two waiters on a lock and on a capacity-2 semaphore; Model (two-waiter); Local (`TestP2Deterministic`, `TestP4SemaphoreSchedules`) | |
 | **W3** | Cancellation and grant are atomic with respect to each other. Cancelling either prevents the grant or returns the grant that already committed. It never releases a grant. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestP2Deterministic`, `TestP2WithLeaseQueuedHandoffAndCancellation`); Staging (pending cancellation) | |
 | **W4** | A pending wait survives the client disconnecting. Resuming the same attempt continues the same intent rather than queueing again. | Local (`TestP2DuplicateAndDisconnect`, `TestP2SDKResumesSameIntent`, `TestP2TwoProcesses`); Staging (disconnect after admission) | |
 | **W5** | Every pending waiter is eventually granted, cancelled or expired, without further client requests. | Multi-actor ([P6](#p6-model-checking)): alarms alone resolve everything due within the horizon; Local (real alarms in `TestP2Alarm`); Staging (alarm-only handoff, observed). No time bound is claimed: Unverified as a bounded guarantee. | I6 |
@@ -198,9 +201,9 @@ properties. They are kept for traceability; this document is the summary.
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **SF1** | Each generation has at most one producer, and only the producer can complete it. | Native tests ([singleflight](../crates/core/tests/singleflight.rs)); Local (`TestSingleflightRecovery`); Staging ([results](singleflight-staging-results.md)) | |
-| **SF2** | The first terminal outcome of a generation is final. Retrying completion cannot replace it, and every uncancelled participant can read it until 60 seconds after completion. | Native; Local (`TestSingleflightRecovery`, `TestSingleflightStorage`); Staging (lost producer reply, late cancellation) | |
-| **SF3** | A producer that does not complete within 30 seconds cannot complete a later generation. Waiters receive `LeaderExpired` at the deadline. | Native; Local (`TestSingleflightCacheFillProcesses`); Staging (producer killed before and after publication) | |
+| **SF1** | Each generation has at most one producer, and only the producer can complete it. | Multi-actor ([P6](#singleflight-model)); Native tests ([singleflight](../crates/core/tests/singleflight.rs)); Local (`TestSingleflightRecovery`); Staging ([results](singleflight-staging-results.md)) | |
+| **SF2** | The first terminal outcome of a generation is final. Retrying completion cannot replace it, and every uncancelled participant can read it until 60 seconds after completion. | Multi-actor ([P6](#singleflight-model)); Native; Local (`TestSingleflightRecovery`, `TestSingleflightStorage`); Staging (lost producer reply, late cancellation) | |
+| **SF3** | A producer that does not complete within 30 seconds cannot complete a later generation. Waiters receive `LeaderExpired` at the deadline. | Multi-actor ([P6](#singleflight-model)); Native; Local (`TestSingleflightCacheFillProcesses`); Staging (producer killed before and after publication) | |
 
 ## Clock
 
@@ -281,18 +284,34 @@ within these bounds:
 | Wait | holder and server-owned waiter; one cancellation | 1 drop, 1 duplicate, 1 regression | 300 ms, wait 300 ms | 868,821 | ~6 s |
 | Wait, acknowledging | waiter acknowledges its pending wait early | 1 drop, 1 duplicate | 300 ms | 509,071 | ~4 s |
 | Semaphore | 3 sharing capacity 2: AcquirePermit, Release | 1 drop, 1 regression | 200 ms | 471,372 | ~5 s |
+| Renewing lock | 2: TryAcquire, Renew, Release | 1 drop, 1 duplicate | 200 ms | 45,567 | <1 s |
+| Queue | holder TryAcquire, Release, then TryAcquire again; 2 server-owned waiters | 1 drop, 1 duplicate | 200 ms | 333,687 | ~4 s |
+| Semaphore queue | capacity 2: 2 holders, 2 server-owned waiters | 1 drop | 200 ms | 516,668 | ~8 s |
+| Sessions | 2 open sessions in the run, TryAcquire, Release; 13 idle sessions already open; owner reopens once | 1 jump to session expiry | 200 ms, then the jump | 418,612 | ~4 s |
+| Window | 1: TryAcquire at position 31, Renew refused at 32, Release at 32 | 1 drop, 1 duplicate, 1 regression | 200 ms | 3,324 | <1 s |
+| Singleflight | 2 callers: generation, join, complete or observe; one cancellation | 1 drop | 100 s in 10 s steps | 809,891 | ~2 s |
+| Singleflight, replaying | 2 callers; a waiter tries to complete | 1 duplicate (join, complete or cancel) | 40 s | 249,966 | <1 s |
 
-`./bin/just test-model` runs these, plus the checks below, in about 30 seconds,
-and is part of `./bin/just test`. `./bin/just test-model-deep` combines the fault
-budgets and adds Renew; see [nightly runs](#nightly-runs).
+`./bin/just test-model` runs these, plus the checks below, in about 55 seconds
+(about 70 seconds with compilation), and is part of `./bin/just test`.
+`./bin/just test-model-deep` combines the fault budgets; see
+[nightly runs](#nightly-runs).
+
+**W2** is judged against registration order, not the core's queue tickets: the
+model records the order in which waits first become pending, and a grant that
+passes an earlier registered waiter still eligible after the transaction is a
+violation. A grant that never waited (TryAcquire) ranks behind every waiter.
 
 **Checks are not vacuous.** Each run must also reach named situations: a
 handoff to a second client, a replayed reply, a conflicting resend, a rejected
 clock regression, an acknowledged attempt replayed and refused, an early
 acknowledgement refused and one accepted, a cancellation before and after the
-grant, an alarm-driven grant, an expired wait and a full semaphore. And each
-property has a deliberately broken variant, outside the core, that the checker
-must catch:
+grant, an alarm-driven grant, an expired wait, a full semaphore, a second
+waiter granted after the first, a TryAcquire refused behind the queue, an Open
+refused for capacity, an owner opening the reserved slot, a request refused for
+an expired session, an alarm cleaning sessions, a Renew refused at the last
+window position and a Release accepted there. And each property has a
+deliberately broken variant, outside the core, that the checker must catch:
 
 | Property | Broken variant | Counterexample |
 | --- | --- | --- |
@@ -307,14 +326,74 @@ must catch:
 | W3 | The adapter drops the cancel flag | 7 steps |
 | W1, W5 | Alarms scheduled from session expiry only | 7 and 11 steps |
 | SM1, F3 | A client routed to a second authority for the same semaphore | 7 steps |
+| W2 | The adapter runs TryAcquire without driving the queue (lock; semaphore) | 10 steps each |
+| W2 | An operator tool swaps the first two waiters' queue tickets | 10 steps |
+| SE3 | The adapter records each outcome again at the next sequence | 13 steps |
+| SF1 | The adapter starts singleflight from an empty snapshot | 10 steps |
+| SF2 | A completion's write is lost after its reply was sent | 18 steps |
+| SF3 | The adapter judges completions at the producer's send time | 11 steps |
 
 **Not covered.** One resource and one authority (except the split-brain
-variant). Sessions are opened before the run and none expires within the
-horizon, so session expiry and capacity (SE3) are not modelled. One waiter, so
-FIFO order (W2) is not. The adapter's eight-second unary hold is modelled as an
-immediate Pending reply followed by a resend of the same attempt. Lease
-capabilities are derived from the stored fence rather than random. Renew is only
-in the nightly run. Singleflight is not modelled.
+variant). The adapter's eight-second unary hold is modelled as an immediate
+Pending reply followed by a resend of the same attempt. Lease and flight
+capabilities are derived from stored state rather than random. The bounded
+sessions run loses no messages; its lossy variant runs nightly. Queue runs have
+two waiters, not the 16 the core allows. Session expiry is covered only through
+the jump described below.
+
+### Session capacity and expiry
+
+The five-minute session idle time is far beyond 100 ms steps, so the sessions run
+uses an abstract clock event, a **jump**: once per run, time moves straight to
+the earliest session expiry still ahead, and afterwards one more 100 ms step is
+allowed. Expiry is exact at the jump: a session whose recorded expiry equals the
+new time is expired. What the jump covers: requests delivered after a session
+expired (they must fail with `SessionExpired`, SE1), alarm cleanup of expired
+sessions, and clients opening fresh sessions afterwards. What it does not cover:
+requests at times between the last ordinary step and the expiry, the ten-minute
+cap on the oldest retained outcome, and a lease still active when its session
+expires. The run cannot reach the last one: leases last at most 60 seconds and
+every grant refreshes the session's idle time.
+
+Capacity starts with 13 idle sessions of another subject, so the two clients'
+Opens reach the 15-session limit for non-owners. SE3 is checked two ways. Any
+Open admitted into the last free slot must come from a current owner. And while
+a client holds an unexpired lease, a probe runs the real core on a copy of the
+store: a Release at the lowest unused window position of any live session of the
+owner's subject, or failing that, a Release from a newly opened session, must
+succeed. The probe judges time as the authority does, the later of the platform
+clock and the stored high-water mark. Capacity is judged per subject: an owner
+whose client has lost track of every session its subject holds, with all 16
+slots taken, cannot release until its lease expires. The core reserves one slot,
+not one per lost session. The model found exactly that state before the probe was
+made per subject, and it is a limit of the client, bounded by the lease TTL.
+
+The window run pre-fills alice's session with 30 contended outcomes through the
+real core, so her grant takes position 31, a Renew at 32 is refused because the
+last position is reserved for Release, and her Release at 32 succeeds.
+
+### Singleflight model
+
+[`flight.rs`](../crates/model/src/flight.rs) drives the real
+`singleflight::durable::Authority` the way the gateway does: restore the stored
+snapshot (empty on first use), apply one action, persist after every call
+including rejections. Callers follow the Go `CacheFill` helper: read the open
+generation, join it with a prepared request, then the producer completes with
+its own value while waiters observe until the flight finishes. A producer can
+pause for any number of steps before completing, which also covers a producer
+that never returns. Time moves in 10-second steps, so the 30-second fill deadline
+and 60-second recovery window fall on step boundaries; completions just before a
+deadline at a finer grain are not explored.
+
+Checks: one producer per generation and each admission deduplicated, and a
+waiter's completion refused (SF1); one terminal outcome per generation in storage
+and in every reply, no Pending after an outcome, and a participant's ticket still
+readable until 60 seconds after the flight finished (SF2); a generation past its
+deadline records `LeaderExpired` whatever the transaction, so a late completion
+cannot take effect, and no generation changes another's outcome (SF3). The runs
+reach a waiter receiving the value, a waiter seeing `LeaderExpired`, a late
+completion refused, a second generation, a replayed join, a refused waiter
+completion, an expired recovery window and a cancellation.
 
 ### P6-1: an acknowledgement racing a queue grant discarded the grant (fixed)
 
@@ -342,7 +421,9 @@ states, 5.6 minutes) pass with the fix.
 
 `./bin/just test-model-deep` enables the faults that the bounded runs split
 apart. Measured 2026-12-06 on an 18 GB laptop; every run below is exhaustive
-and found no violation.
+and found no violation. The [nightly workflow](../.github/workflows/nightly-model.yml)
+runs them on GitHub's standard Linux runner, which has 16 GB; the largest run
+peaks near 11 GB here. That workflow is unverified until it has run on GitHub.
 
 | Run | Adds to the bounded run | States | Time | Peak memory |
 | --- | --- | --- | --- | --- |
@@ -350,6 +431,16 @@ and found no violation.
 | Renewing lock | Renew before Release, TTL 200 ms, 300 ms horizon | 5,690,812 | 48 s | 5.2 GB |
 | Wait | early acknowledgement with cancellation and regression | 24,731,417 | 6.4 min | 9.4 GB |
 | Semaphore | duplicate | 10,025,799 | 2.1 min | 9.8 GB |
+| Queue | waiter cancellation | 5,989,481 | 1.5 min | 8.8 GB |
+| Semaphore queue | waiter cancellation | 8,319,640 | 3.8 min | 9.6 GB |
+| Sessions | a lost message | 1,043,933 | 10 s | 1.3 GB |
+| Singleflight | duplicate (join, complete or cancel) | 12,001,590 | 32 s | 7.2 GB |
+
+Some combinations stayed out of the nightly set because they did not finish in
+5 to 10 minutes here: a clock regression in the queue run, duplicates in the
+semaphore queue run, and the waiter completion together with the other
+singleflight faults (the bounded replaying run covers it). No queue run includes
+a clock regression; C1 is checked in the lock, wait, semaphore and window runs.
 
 A lock run with every fault at once (duplicate, acknowledgements, early
 acknowledgement and clock regression) did not finish: it stopped at a

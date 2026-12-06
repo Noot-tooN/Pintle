@@ -45,7 +45,10 @@ fn deep_queue() {
 #[test]
 #[ignore = "nightly"]
 fn deep_semaphore_queue() {
-    passes("deep semaphore queue", Config::deep(Scenario::QueueSemaphore));
+    passes(
+        "deep semaphore queue",
+        Config::deep(Scenario::QueueSemaphore),
+    );
 }
 
 #[test]

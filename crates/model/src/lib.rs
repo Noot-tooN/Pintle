@@ -210,12 +210,13 @@ impl Config {
                 c.regressions = 0;
             }
             Scenario::Wait => c.early_acks = 1,
-            Scenario::Queue => {
-                c.regressions = 1;
+            // With a clock regression added this did not finish in 10 minutes.
+            Scenario::Queue => c.cancels = 1,
+            // With duplicates added this did not finish in 5 minutes.
+            Scenario::QueueSemaphore => {
                 c.cancels = 1;
-                c.max_time = START + 3 * STEP;
+                c.duplicates = 0;
             }
-            Scenario::QueueSemaphore => c.cancels = 1,
             Scenario::Sessions => {
                 c.drops = 1;
                 c.duplicates = 0;

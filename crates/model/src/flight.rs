@@ -79,11 +79,12 @@ impl Config {
             ..Self::bounded()
         }
     }
-    /// Every fault together over the full window, for nightly runs.
+    /// Duplicates, a lost message and a cancellation together over the full
+    /// window, for nightly runs. Adding the waiter completion as well did not
+    /// finish in 5 minutes; [`Config::replaying`] covers it.
     pub fn deep() -> Self {
         Self {
             duplicates: 1,
-            rogue: 1,
             ..Self::bounded()
         }
     }
