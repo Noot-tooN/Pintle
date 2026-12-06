@@ -16,12 +16,17 @@
 //! [`Mutation`] variants break the system *around* the core (an adapter, SDK
 //! or operator bug). They exist to show each property can fail; the core is
 //! never modified.
+//!
+//! Session expiry uses an abstract clock event, [`Act::Jump`], because the
+//! five-minute idle timeout is far beyond the 100 ms steps used elsewhere. See
+//! [`Scenario::Sessions`]. Singleflight is modelled separately in [`flight`].
+pub mod flight;
 use pintle_core::{
     Transaction,
     lease::{Command, Mutation as Change, Reply},
     semaphore,
     session::{
-        self, Frame, Output,
+        self, Frame, Output, WINDOW,
         waiting::{self, Action},
     },
 };
@@ -33,7 +38,9 @@ pub const START: u64 = 1_000;
 pub const STEP: u64 = 100;
 pub const WAIT_MS: u64 = 300;
 pub const CAPACITY: u32 = 2;
-const SUBJECTS: [&str; 3] = ["alice", "bob", "carol"];
+const SUBJECTS: [&str; 4] = ["alice", "bob", "carol", "dave"];
+/// Subject of the idle sessions that pre-fill authority capacity.
+const FILLER: &str = "filler";
 
 /// Which system the model explores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +53,18 @@ pub enum Scenario {
     Wait,
     /// Three clients sharing a capacity-2 semaphore.
     Semaphore,
+    /// W2 for a lock: a holder that releases and then tries again, and two
+    /// server-owned waiters queued behind it.
+    Queue,
+    /// W2 for a capacity-2 semaphore: two holders and two queued waiters.
+    QueueSemaphore,
+    /// SE3 and session expiry: sessions opened inside the run over the lossy
+    /// network, capacity pre-filled with idle sessions, the owner reopening a
+    /// session, and a clock jump ([`Act::Jump`]) to the next session expiry.
+    Sessions,
+    /// SE3 for the request window: the owner's session already retains 30
+    /// outcomes, so its grant and Release use the last two positions.
+    Window,
 }
 
 /// Deliberate faults outside the core. `None` is the real system.
@@ -74,6 +93,14 @@ pub enum Mutation {
     BlindAlarm,
     /// Carol is routed to a second authority for the same semaphore.
     SplitBrain,
+    /// The adapter runs TryAcquire without driving the waiter queue first.
+    SkipQueueOnTry,
+    /// An operator tool rewrites queue metadata, swapping the first two
+    /// waiters' tickets after the second registers.
+    SwapTickets,
+    /// The adapter also records each executed outcome at the next sequence,
+    /// consuming a window position the client never used.
+    ExtraReceipt,
 }
 
 #[derive(Clone, Debug)]
@@ -95,23 +122,42 @@ pub struct Config {
     pub renew: bool,
     /// Lock clients acknowledge their session after the last operation.
     pub ack: bool,
+    /// Semaphore capacity.
+    pub capacity: u32,
+    /// Idle sessions of another subject opened before the run.
+    pub fillers: usize,
+    /// Contended outcomes already retained in alice's session before the run.
+    pub window_fill: u64,
+    /// Clock jumps to the next session expiry.
+    pub jumps: u8,
+    /// Times alice abandons her session while holding the lock.
+    pub reopens: u8,
 }
 
 impl Config {
     /// Small bounds that finish in seconds. Lock acknowledgements are covered
     /// separately by [`Config::acknowledging`] to keep each run small.
     pub fn bounded(scenario: Scenario) -> Self {
+        // Queue runs need two lease generations: the holder's, then the
+        // first waiter's, before the second waiter is granted.
         let max_time = match scenario {
-            Scenario::Single | Scenario::Lock | Scenario::Semaphore => START + 2 * STEP,
             Scenario::Wait => START + 3 * STEP,
+            _ => START + 2 * STEP,
         };
+        let queue = matches!(scenario, Scenario::Queue | Scenario::QueueSemaphore);
         Self {
             scenario,
             mutation: Mutation::None,
-            drops: 1,
-            duplicates: u8::from(scenario != Scenario::Semaphore),
+            // Sessions loses no messages in the bounded run: with lost or
+            // duplicated Opens it grows past the CI budget, so the lossy
+            // variant runs nightly.
+            drops: u8::from(scenario != Scenario::Sessions),
+            duplicates: u8::from(!matches!(
+                scenario,
+                Scenario::Semaphore | Scenario::QueueSemaphore | Scenario::Sessions
+            )),
             retries: 0,
-            regressions: 1,
+            regressions: u8::from(!queue && scenario != Scenario::Sessions),
             conflicts: u8::from(scenario == Scenario::Lock),
             cancels: u8::from(scenario == Scenario::Wait),
             early_acks: 0,
@@ -119,7 +165,25 @@ impl Config {
             ttl: 100,
             renew: false,
             ack: false,
+            capacity: CAPACITY,
+            fillers: if scenario == Scenario::Sessions {
+                13
+            } else {
+                0
+            },
+            window_fill: if scenario == Scenario::Window { 30 } else { 0 },
+            jumps: u8::from(scenario == Scenario::Sessions),
+            reopens: u8::from(scenario == Scenario::Sessions),
         }
+    }
+    /// A short renewing lock history for the bounded suite: Renew before
+    /// Release, without the conflicting resend or clock regression.
+    pub fn bounded_renewing() -> Self {
+        let mut c = Self::bounded(Scenario::Lock);
+        c.renew = true;
+        c.conflicts = 0;
+        c.regressions = 0;
+        c
     }
     /// Clients acknowledge their sessions. Lock clients acknowledge after their
     /// last operation; a waiter acknowledges its still-pending wait early.
@@ -146,7 +210,17 @@ impl Config {
                 c.regressions = 0;
             }
             Scenario::Wait => c.early_acks = 1,
-            Scenario::Single | Scenario::Semaphore => {}
+            Scenario::Queue => {
+                c.regressions = 1;
+                c.cancels = 1;
+                c.max_time = START + 3 * STEP;
+            }
+            Scenario::QueueSemaphore => c.cancels = 1,
+            Scenario::Sessions => {
+                c.drops = 1;
+                c.duplicates = 0;
+            }
+            Scenario::Single | Scenario::Semaphore | Scenario::Window => {}
         }
         c
     }
@@ -165,13 +239,17 @@ impl Config {
     }
     fn clients(&self) -> usize {
         match self.scenario {
-            Scenario::Single => 1,
-            Scenario::Lock | Scenario::Wait => 2,
-            Scenario::Semaphore => 3,
+            Scenario::Single | Scenario::Window => 1,
+            Scenario::Lock | Scenario::Wait | Scenario::Sessions => 2,
+            Scenario::Semaphore | Scenario::Queue => 3,
+            Scenario::QueueSemaphore => 4,
         }
     }
     fn semaphore(&self) -> bool {
-        self.scenario == Scenario::Semaphore
+        matches!(
+            self.scenario,
+            Scenario::Semaphore | Scenario::QueueSemaphore
+        )
     }
     fn stores(&self) -> usize {
         if self.mutation == Mutation::SplitBrain {
@@ -197,12 +275,15 @@ pub enum Op {
     Renew { token: String },
     Release { token: String },
     Ack { through: u64 },
+    Open,
 }
 
 /// A prepared request. Retries resend it unchanged.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Prepared {
     pub step: u8,
+    /// The session the attempt was prepared in; empty for Open.
+    pub session: String,
     pub seq: u64,
     pub id: String,
     pub holder: String,
@@ -233,6 +314,8 @@ pub enum Out {
     Rejected(String),
     Waiting(String),
     Session,
+    /// A session opened, with its ID.
+    Opened(String),
     Unavailable,
 }
 
@@ -270,6 +353,10 @@ pub struct Client {
     lease: Option<String>,
     receipts: BTreeMap<u64, Out>,
     decided: BTreeMap<u8, u8>,
+    /// The operation to continue with once a (re)opened session is ready.
+    resume: Option<Op>,
+    /// Wait for the clock to move before resending (an exhausted Open).
+    after_tick: bool,
 }
 
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
@@ -279,6 +366,8 @@ pub struct Ghost {
     fences: BTreeSet<u64>,
     cancelled: BTreeSet<String>,
     acked: BTreeMap<(u8, String), u64>,
+    /// Waiter acquisition IDs in the order they first became pending (W2).
+    registered: Vec<String>,
     pub violations: BTreeSet<&'static str>,
     /// Situations reached, so a passing run can show it was not vacuous.
     pub events: BTreeSet<&'static str>,
@@ -298,6 +387,10 @@ pub struct State {
     conflicts: u8,
     cancels: u8,
     early_acks: u8,
+    jumps: u8,
+    reopens: u8,
+    /// Requests and ticks are allowed while `now < limit`.
+    limit: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +404,11 @@ pub enum Act {
     Cancel(usize),
     EarlyAck(usize),
     Tick,
+    /// Advance straight to the earliest session expiry still ahead.
+    Jump,
+    /// Alice loses her session (a crash) while holding the lock, and opens
+    /// another to release.
+    Reopen(usize),
     Regress,
     Alarm(usize),
 }
@@ -465,7 +563,85 @@ fn entries(store: &BTreeMap<String, String>, session: &str) -> (u64, BTreeMap<u6
     (0, BTreeMap::new())
 }
 
-fn to_out(output: Output) -> Out {
+/// Pending server-owned waits as (ticket, deadline, acquisition ID), in queue
+/// order, read from session records.
+fn queue(store: &BTreeMap<String, String>) -> Vec<(u64, u64, String)> {
+    let mut out = Vec::new();
+    for v in session_records(store) {
+        if let Some(entries) = v["entries"].as_object() {
+            for c in entries.values() {
+                if c["waiting"]["state"] == "Pending" {
+                    out.push((
+                        num(&c["waiting"]["ticket"]),
+                        num(&c["waiting"]["deadline"]),
+                        c["command"]["id"].as_str().unwrap_or_default().to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+/// Every non-empty session record.
+fn session_records(store: &BTreeMap<String, String>) -> Vec<Value> {
+    store
+        .range("session/".to_string()..)
+        .take_while(|(k, _)| k.starts_with("session/"))
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .collect()
+}
+/// The recorded expiry of a session, if its record still exists.
+fn session_expiry(store: &BTreeMap<String, String>, id: &str) -> Option<u64> {
+    session_records(store)
+        .into_iter()
+        .find(|v| v["info"]["id"].as_str() == Some(id))
+        .and_then(|v| v["info"]["expires_at_ms"].as_u64())
+}
+/// Sessions that have not expired at `now`.
+fn live_sessions(store: &BTreeMap<String, String>, now: u64) -> usize {
+    session_records(store)
+        .iter()
+        .filter(|v| v["info"]["expires_at_ms"].as_u64().is_some_and(|e| e > now))
+        .count()
+}
+/// Rewrite one session record in place, as an operator tool or a buggy
+/// adapter would; used only by [`Mutation`]s.
+fn edit_session(store: &mut BTreeMap<String, String>, id: &str, f: impl FnOnce(&mut Value)) {
+    let key = store
+        .range("session/".to_string()..)
+        .take_while(|(k, _)| k.starts_with("session/"))
+        .find(|(_, raw)| {
+            serde_json::from_str::<Value>(raw).is_ok_and(|v| v["info"]["id"].as_str() == Some(id))
+        })
+        .map(|(k, _)| k.clone());
+    if let Some(key) = key {
+        let mut v: Value = serde_json::from_str(&store[&key]).expect("session record");
+        f(&mut v);
+        store.insert(key, v.to_string());
+    }
+}
+/// Rewrite the queue ticket of the pending wait with this acquisition ID.
+fn set_ticket(store: &mut BTreeMap<String, String>, id: &str, ticket: u64) {
+    let sessions: Vec<String> = session_records(store)
+        .iter()
+        .filter_map(|v| v["info"]["id"].as_str().map(str::to_string))
+        .collect();
+    for session in sessions {
+        edit_session(store, &session, |v| {
+            if let Some(entries) = v["entries"].as_object_mut() {
+                for c in entries.values_mut() {
+                    if c["command"]["id"].as_str() == Some(id) && c["waiting"].is_object() {
+                        c["waiting"]["ticket"] = Value::String(ticket.to_string());
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn to_out(output: Output, open: bool) -> Out {
     match output {
         Output::Operation(Reply::Applied { receipt, .. }) => match receipt.mutation {
             Change::Acquired(l) => Out::Grant {
@@ -486,6 +662,7 @@ fn to_out(output: Output) -> Out {
         Output::Operation(Reply::Rejected(r)) => Out::Refused(format!("{r:?}")),
         Output::Rejected(r) => Out::Rejected(format!("{r:?}")),
         Output::Waiting(s) => Out::Waiting(format!("{s:?}")),
+        Output::Session(info) if open => Out::Opened(info.id),
         Output::Session(_) => Out::Session,
     }
 }
@@ -499,16 +676,16 @@ impl PintleModel {
 
     fn command(&self, req: &Prepared) -> Command {
         match &req.op {
-            Op::Try | Op::Wait { .. } => Command::Acquire {
+            Op::Wait { .. } | Op::Permit if self.config.semaphore() => Command::AcquirePermit {
                 id: req.id.clone(),
                 holder: req.holder.clone(),
                 ttl_ms: self.config.ttl.into(),
+                capacity: self.config.capacity,
             },
-            Op::Permit => Command::AcquirePermit {
+            Op::Try | Op::Wait { .. } | Op::Permit => Command::Acquire {
                 id: req.id.clone(),
                 holder: req.holder.clone(),
                 ttl_ms: self.config.ttl.into(),
-                capacity: CAPACITY,
             },
             Op::Renew { token } => Command::Renew {
                 id: req.id.clone(),
@@ -519,7 +696,7 @@ impl PintleModel {
                 id: req.id.clone(),
                 token: token.clone(),
             },
-            Op::Ack { .. } => unreachable!("acknowledgement is not a lease command"),
+            Op::Ack { .. } | Op::Open => unreachable!("not a lease command"),
         }
     }
 
@@ -545,6 +722,11 @@ impl PintleModel {
             acknowledged: 0,
         };
         match &req.op {
+            Op::Open => waiting::apply_with_tokens(&mut tx, subject, Action::Open, now, &mut next),
+            Op::Try | Op::Permit if self.config.mutation == Mutation::SkipQueueOnTry => {
+                let command = self.command(req);
+                session::execute(&mut tx, subject, &frame, &command, now, &next()?)
+            }
             Op::Ack { through } => waiting::apply_with_tokens(
                 &mut tx,
                 subject,
@@ -587,6 +769,78 @@ impl PintleModel {
         }
     }
 
+    /// Retain `window_fill` contended outcomes in alice's session: another
+    /// holder owns the lock, briefly, while alice's attempts are recorded.
+    fn fill_window(&self, store: &mut BTreeMap<String, String>, session: &str, at: u64) {
+        let execute =
+            |store: &mut BTreeMap<String, String>, subject: &str, session: &str, seq: u64| {
+                let mut next = capabilities(store);
+                let mut tx = Mem(store);
+                let frame = Frame {
+                    session_id: session.into(),
+                    sequence: seq,
+                    acknowledged: 0,
+                };
+                let command = Command::Acquire {
+                    id: format!("{subject}-{seq}"),
+                    holder: "worker".into(),
+                    ttl_ms: self.config.ttl.into(),
+                };
+                waiting::apply_with_tokens(
+                    &mut tx,
+                    subject,
+                    Action::Execute {
+                        frame: &frame,
+                        command: &command,
+                    },
+                    at,
+                    &mut next,
+                )
+                .expect("fill window")
+            };
+        let holder = {
+            let mut tx = Mem(store);
+            match waiting::apply_with_tokens(&mut tx, FILLER, Action::Open, at, &mut || {
+                Ok(format!("{:064x}", 0))
+            })
+            .expect("open filler session")
+            {
+                Output::Session(info) => info.id,
+                other => panic!("open: {other:?}"),
+            }
+        };
+        let held = execute(store, FILLER, &holder, 1);
+        assert!(
+            matches!(held, Output::Operation(Reply::Applied { .. })),
+            "{held:?}"
+        );
+        for seq in 1..=self.config.window_fill {
+            let out = execute(store, SUBJECTS[0], session, seq);
+            assert!(
+                matches!(out, Output::Operation(Reply::Contended)),
+                "{out:?}"
+            );
+        }
+    }
+    /// The earliest session expiry still ahead, across every authority.
+    fn next_session_expiry(&self, s: &State) -> Option<u64> {
+        s.stores
+            .iter()
+            .flat_map(session_records)
+            .filter_map(|v| v["info"]["expires_at_ms"].as_u64())
+            .filter(|e| *e > s.now)
+            .min()
+    }
+    /// Clients waiting for the clock to move may send again.
+    fn clock_moved(s: &mut State) {
+        for c in &mut s.clients {
+            if c.after_tick {
+                c.after_tick = false;
+                c.sent = false;
+            }
+        }
+    }
+
     fn scheduler(&self, store: &BTreeMap<String, String>) -> Option<u64> {
         let tx = Read(store);
         if self.config.mutation == Mutation::BlindAlarm {
@@ -600,7 +854,7 @@ impl PintleModel {
     }
 
     fn prepare(&self, client: &mut Client, index: usize, step: u8, op: Op) {
-        let seq = if matches!(op, Op::Ack { .. }) {
+        let seq = if matches!(op, Op::Ack { .. } | Op::Open) {
             0
         } else {
             client.next_seq += 1;
@@ -608,6 +862,7 @@ impl PintleModel {
         };
         client.current = Some(Prepared {
             step,
+            session: client.session.clone(),
             seq,
             id: format!("{}-{seq}", SUBJECTS[index]),
             holder: "worker".into(),
@@ -640,11 +895,37 @@ impl PintleModel {
             (Scenario::Lock, Op::Ack { .. }, _) => None,
             (Scenario::Lock, _, _) => acknowledge.then(|| ack(client)),
             (
-                Scenario::Wait | Scenario::Semaphore,
+                Scenario::Wait
+                | Scenario::Semaphore
+                | Scenario::QueueSemaphore
+                | Scenario::Sessions,
                 Op::Try | Op::Permit,
                 Out::Grant { token, .. },
             ) => {
                 client.lease = Some(token.clone());
+                Some(Op::Release {
+                    token: token.clone(),
+                })
+            }
+            // The queue holder releases, then tries once more behind the waiters.
+            (Scenario::Queue, Op::Try, Out::Grant { token, .. }) if current.step == 0 => {
+                client.lease = Some(token.clone());
+                Some(Op::Release {
+                    token: token.clone(),
+                })
+            }
+            (Scenario::Queue, Op::Release { .. }, _) => Some(Op::Try),
+            // The window owner's Renew would take the last position, which is
+            // reserved for Release; the refused attempt was never recorded, so
+            // the client reuses its sequence for the Release.
+            (Scenario::Window, Op::Try, Out::Grant { token, .. }) => {
+                client.lease = Some(token.clone());
+                Some(Op::Renew {
+                    token: token.clone(),
+                })
+            }
+            (Scenario::Window, Op::Renew { token }, Out::Rejected(r)) if r == "Exhausted" => {
+                client.next_seq -= 1;
                 Some(Op::Release {
                     token: token.clone(),
                 })
@@ -687,6 +968,29 @@ impl PintleModel {
         if !is_current || out.transient() || out == Out::Waiting("Pending".into()) {
             return;
         }
+        if req.op == Op::Open {
+            match &out {
+                Out::Opened(id) => {
+                    client.session = id.clone();
+                    if let Some(op) = client.resume.take() {
+                        self.prepare(client, index, req.step + 1, op);
+                    } else {
+                        client.current = None;
+                    }
+                }
+                // Capacity is full: wait for the clock to move, then retry.
+                _ => client.after_tick = true,
+            }
+            return;
+        }
+        if out == Out::Rejected("SessionExpired".into()) {
+            // The session is gone; open another and continue with the same
+            // operation as a fresh attempt there.
+            client.session.clear();
+            client.resume = Some(req.op.clone());
+            self.prepare(client, index, req.step + 1, Op::Open);
+            return;
+        }
         let mut client = s.clients[index].clone();
         self.advance(&mut client, index, &out);
         s.clients[index] = client;
@@ -695,7 +999,7 @@ impl PintleModel {
     fn deliver(&self, s: &mut State, index: usize, req: Prepared) {
         let k = self.config.store_of(index);
         let subject = SUBJECTS[index];
-        let session = s.clients[index].session.clone();
+        let session = req.session.clone();
         let before = s.stores[k].clone();
         let real = s.now;
         let mut now = real;
@@ -708,7 +1012,7 @@ impl PintleModel {
         let result = self.transact(&mut work, subject, &session, &req, now);
         let out = match result {
             Ok(output) => {
-                let out = to_out(output);
+                let out = to_out(output, req.op == Op::Open);
                 self.mutate_after(&before, &mut work, &req, &out);
                 s.stores[k] = work;
                 out
@@ -728,6 +1032,7 @@ impl PintleModel {
             }
             _ => {}
         }
+        self.observe(s, &before, now, index, &req, &out);
         // Request bookkeeping for SE1, SE2 and W3.
         let key = (k as u8, session.clone());
         let acked = s.ghost.acked.get(&key).copied().unwrap_or(0);
@@ -741,7 +1046,7 @@ impl PintleModel {
                 "early-ack-rejected"
             });
         }
-        if !matches!(req.op, Op::Ack { .. })
+        if !matches!(req.op, Op::Ack { .. } | Op::Open)
             && req.seq <= acked
             && !out.transient()
             && !matches!(&out, Out::Rejected(r) if r == "Acknowledged" || r == "SessionExpired")
@@ -834,8 +1139,184 @@ impl PintleModel {
             (Mutation::AckReleases, Op::Ack { .. }) => {
                 after.insert("owner".into(), "null".into());
             }
+            (Mutation::SwapTickets, _) => {
+                let (old, new) = (queue(before), queue(after));
+                if old.len() < 2 && new.len() >= 2 {
+                    set_ticket(after, &new[0].2, new[1].0);
+                    set_ticket(after, &new[1].2, new[0].0);
+                }
+            }
+            (Mutation::ExtraReceipt, op)
+                if !matches!(op, Op::Ack { .. } | Op::Open) && out.decided().is_some() =>
+            {
+                let seq = req.seq;
+                edit_session(after, &req.session, |v| {
+                    let acknowledged = v["info"]["acknowledged"].as_u64().unwrap_or(0);
+                    let Some(entries) = v["entries"].as_object_mut() else {
+                        return;
+                    };
+                    let next = (seq + 1).to_string();
+                    if seq < acknowledged + WINDOW
+                        && !entries.contains_key(&next)
+                        && let Some(entry) = entries.get(&seq.to_string()).cloned()
+                    {
+                        entries.insert(next, entry);
+                    }
+                });
+            }
             _ => {}
         }
+    }
+
+    /// Situations and checks that need the request, its reply and the store
+    /// before the transaction: W2's no-barging situation, session expiry
+    /// (SE1) and session capacity (SE3).
+    fn observe(
+        &self,
+        s: &mut State,
+        before: &BTreeMap<String, String>,
+        now: u64,
+        index: usize,
+        req: &Prepared,
+        out: &Out,
+    ) {
+        let events = &mut s.ghost.events;
+        if matches!(req.op, Op::Try | Op::Permit)
+            && *out == Out::Contended
+            && free_at(before, now)
+            && queue(before).iter().any(|(_, deadline, _)| *deadline > now)
+        {
+            // A slot was free, but an eligible waiter was ahead of this TryAcquire.
+            events.insert("try-behind-queue");
+        }
+        // SE1: an attempt whose session has expired never executes.
+        if !matches!(req.op, Op::Open) && !req.session.is_empty() {
+            let expired = session_expiry(before, &req.session).is_none_or(|e| e <= now);
+            if expired {
+                match out {
+                    Out::Rejected(r) if r == "SessionExpired" => {
+                        events.insert("session-expired");
+                    }
+                    o if o.transient() => {}
+                    _ => {
+                        s.ghost.violations.insert("SE1");
+                    }
+                }
+            }
+        }
+        match (&req.op, out) {
+            (Op::Open, Out::Rejected(r)) if r == "Exhausted" => {
+                events.insert("open-exhausted");
+            }
+            // SE3: the last free session slot goes only to a current owner.
+            (Op::Open, Out::Opened(_))
+                if live_sessions(before, now) >= session::MAX_SESSIONS - 1 =>
+            {
+                if owners(before)
+                    .iter()
+                    .flatten()
+                    .any(|o| o.subject == SUBJECTS[index] && o.expires > now)
+                {
+                    events.insert("owner-used-reserved-slot");
+                } else {
+                    s.ghost.violations.insert("SE3");
+                }
+            }
+            (Op::Renew { .. }, Out::Rejected(r)) if r == "Exhausted" => {
+                events.insert("last-position-refused");
+            }
+            (Op::Release { .. }, Out::Released { .. }) if req.seq == WINDOW => {
+                events.insert("release-at-last-position");
+            }
+            _ => {}
+        }
+    }
+
+    /// SE3: whenever a client holds an unexpired lease, its subject can still
+    /// release it. Probes run the real core on copies of the store: a Release
+    /// at the lowest unused window position of any live session of the
+    /// owner's subject, or, in the sessions scenario, a Release from a newly
+    /// opened session. Capacity is judged per subject: a client that has lost
+    /// track of every session its subject holds is not covered.
+    fn owner_can_release(&self, s: &State) -> bool {
+        if !matches!(self.config.scenario, Scenario::Sessions | Scenario::Window) {
+            return true;
+        }
+        for (i, c) in s.clients.iter().enumerate() {
+            let Some(token) = &c.lease else { continue };
+            let store = &s.stores[self.config.store_of(i)];
+            // Judge at authority time: after a platform clock regression the
+            // authority refuses everything (C1) and has already judged expiry
+            // at its stored high-water mark.
+            let now = s.now.max(stored_clock(store));
+            let Some(owner) = owners(store)
+                .into_iter()
+                .flatten()
+                .find(|o| o.token == *token && o.expires > now)
+            else {
+                continue;
+            };
+            let in_session = session_records(store).iter().any(|v| {
+                let Some(id) = v["info"]["id"].as_str() else {
+                    return false;
+                };
+                v["subject"].as_str() == Some(SUBJECTS[i])
+                    && v["info"]["expires_at_ms"].as_u64().is_some_and(|e| e > now)
+                    && {
+                        let (acknowledged, entries) = entries(store, id);
+                        ((acknowledged + 1)..=(acknowledged + WINDOW))
+                            .find(|n| !entries.contains_key(n))
+                            .is_some_and(|n| self.probe_release(store, i, id, n, &owner, now))
+                    }
+            });
+            if in_session {
+                continue;
+            }
+            if self.config.scenario == Scenario::Sessions {
+                let mut copy = store.clone();
+                let open = Prepared {
+                    step: 0,
+                    session: String::new(),
+                    seq: 0,
+                    id: "probe-open".into(),
+                    holder: "worker".into(),
+                    op: Op::Open,
+                    variant: 0,
+                };
+                if let Ok(Output::Session(info)) =
+                    self.transact(&mut copy, SUBJECTS[i], "", &open, now)
+                    && self.probe_release(&copy, i, &info.id, 1, &owner, now)
+                {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
+    fn probe_release(
+        &self,
+        store: &BTreeMap<String, String>,
+        client: usize,
+        session: &str,
+        seq: u64,
+        owner: &Owner,
+        now: u64,
+    ) -> bool {
+        let mut copy = store.clone();
+        let release = Prepared {
+            step: 0,
+            session: session.into(),
+            seq,
+            id: "probe-release".into(),
+            holder: "worker".into(),
+            op: Op::Release {
+                token: owner.token.clone(),
+            },
+            variant: 0,
+        };
+        self.transact(&mut copy, SUBJECTS[client], session, &release, now)
+            .is_ok_and(|o| matches!(to_out(o, false), Out::Released { .. }))
     }
 
     fn alarm(&self, s: &mut State, k: usize) -> bool {
@@ -863,6 +1344,9 @@ impl PintleModel {
         if s.ghost.grants.len() > granted {
             s.ghost.events.insert("alarm-grant");
         }
+        if session_records(&s.stores[k]).len() < session_records(&before).len() {
+            s.ghost.events.insert("session-cleaned");
+        }
         true
     }
 
@@ -879,12 +1363,11 @@ impl PintleModel {
         out: Option<&Out>,
     ) {
         let after = s.stores[k].clone();
-        let v = &mut s.ghost.violations;
         // C1: regressed platform time fails closed and changes nothing.
         if real < stored_clock(before) {
             let rejected = out.is_none_or(|o| o.transient());
             if !rejected || after != *before {
-                v.insert("C1");
+                s.ghost.violations.insert("C1");
             }
         }
         let req = request.map(|(_, r)| r);
@@ -901,6 +1384,7 @@ impl PintleModel {
             let renewed = by_holder
                 && matches!(req.map(|r| &r.op), Some(Op::Renew { token }) if *token == a.token);
             let ack = matches!(req.map(|r| &r.op), Some(Op::Ack { .. }));
+            let v = &mut s.ghost.violations;
             match new.get(i).cloned().flatten() {
                 Some(b) if b.token == a.token => {
                     if b != *a && !renewed {
@@ -917,12 +1401,37 @@ impl PintleModel {
             }
         }
         let fences = slot_fences(before);
+        let waiting = queue(&after);
+        for (_, _, id) in &waiting {
+            if !s.ghost.registered.contains(id) {
+                s.ghost.registered.push(id.clone());
+            }
+        }
         for (i, b) in new.iter().enumerate() {
             let Some(b) = b else { continue };
             if old.get(i).cloned().flatten().map(|a| a.token) == Some(b.token.clone()) {
                 continue;
             }
+            // W2: a grant never passes an eligible waiter that registered
+            // earlier. A grant that never waited ranks behind every waiter.
+            let position = s
+                .ghost
+                .registered
+                .iter()
+                .position(|id| *id == b.id)
+                .unwrap_or(usize::MAX);
+            if position == 1 {
+                s.ghost.events.insert("queue-second-grant");
+            }
+            if s.ghost.registered.iter().take(position).any(|earlier| {
+                waiting
+                    .iter()
+                    .any(|(_, deadline, id)| id == earlier && *deadline > now)
+            }) {
+                s.ghost.violations.insert("W2");
+            }
             // A new grant.
+            let v = &mut s.ghost.violations;
             if let Some(token) = s.ghost.grants.get(&b.id)
                 && *token != b.token
             {
@@ -949,7 +1458,7 @@ impl PintleModel {
             && free_at(&after, now)
             && pending(&after).iter().any(|deadline| *deadline > now)
         {
-            v.insert("W1");
+            s.ghost.violations.insert("W1");
         }
     }
 }
@@ -965,27 +1474,48 @@ impl Model for PintleModel {
     fn init_states(&self) -> Vec<State> {
         let mut stores = Vec::new();
         let mut sessions = vec![String::new(); self.config.clients()];
+        // Sessions opened before the run happen at `opened`; the window
+        // scenario fills its session earlier, while another holder still owns
+        // the lock, so the run starts with the lock free.
+        let opened = if self.config.scenario == Scenario::Window {
+            START - 2 * STEP
+        } else {
+            START
+        };
+        let open = |tx: &mut Mem<'_>, subject: &str| match waiting::apply_with_tokens(
+            tx,
+            subject,
+            Action::Open,
+            opened,
+            &mut || Ok(format!("{:064x}", 0)),
+        )
+        .expect("open session")
+        {
+            Output::Session(info) => info.id,
+            other => panic!("open: {other:?}"),
+        };
         for k in 0..self.config.stores() {
             let mut store = BTreeMap::new();
             let mut tx = Mem(&mut store);
             if self.config.semaphore() {
                 semaphore::initialize(&mut tx).expect("initialize semaphore");
             }
+            for _ in 0..self.config.fillers {
+                open(&mut tx, FILLER);
+            }
+            if self.config.scenario == Scenario::Sessions {
+                // Clients open their sessions inside the run.
+                stores.push(store);
+                continue;
+            }
             for (i, session) in sessions.iter_mut().enumerate() {
-                let opened = waiting::apply_with_tokens(
-                    &mut tx,
-                    SUBJECTS[i],
-                    Action::Open,
-                    START,
-                    &mut || Ok(format!("{:064x}", 0)),
-                )
-                .expect("open session");
-                let Output::Session(info) = opened else {
-                    panic!("open: {opened:?}")
-                };
+                let id = open(&mut tx, SUBJECTS[i]);
                 if self.config.store_of(i) == k {
-                    *session = info.id;
+                    *session = id;
                 }
+            }
+            if self.config.window_fill > 0 {
+                self.fill_window(&mut store, &sessions[0], opened);
             }
             stores.push(store);
         }
@@ -993,6 +1523,10 @@ impl Model for PintleModel {
         let first = |i: usize| match scenario {
             Scenario::Semaphore => Op::Permit,
             Scenario::Wait if i == 1 => Op::Wait { cancel: false },
+            Scenario::Queue if i > 0 => Op::Wait { cancel: false },
+            Scenario::QueueSemaphore if i < 2 => Op::Permit,
+            Scenario::QueueSemaphore => Op::Wait { cancel: false },
+            Scenario::Sessions => Op::Open,
             _ => Op::Try,
         };
         let clients = sessions
@@ -1001,13 +1535,15 @@ impl Model for PintleModel {
             .map(|(i, session)| {
                 let mut c = Client {
                     session,
-                    next_seq: 0,
+                    next_seq: if i == 0 { self.config.window_fill } else { 0 },
                     current: None,
                     sent: false,
                     cancelled: false,
                     lease: None,
                     receipts: BTreeMap::new(),
                     decided: BTreeMap::new(),
+                    resume: (scenario == Scenario::Sessions).then_some(Op::Try),
+                    after_tick: false,
                 };
                 self.prepare(&mut c, i, 0, first(i));
                 c
@@ -1026,6 +1562,9 @@ impl Model for PintleModel {
             conflicts: self.config.conflicts,
             cancels: self.config.cancels,
             early_acks: self.config.early_acks,
+            jumps: self.config.jumps,
+            reopens: self.config.reopens,
+            limit: self.config.max_time,
         }]
     }
 
@@ -1042,11 +1581,16 @@ impl Model for PintleModel {
                 actions.push(Act::Duplicate(i));
             }
         }
-        if s.now < self.config.max_time {
+        if s.now < s.limit {
             for (i, c) in s.clients.iter().enumerate() {
                 let Some(current) = &c.current else { continue };
+                if s.reopens > 0 && i == 0 && c.lease.is_some() && !c.session.is_empty() {
+                    actions.push(Act::Reopen(i));
+                }
                 if !c.sent {
-                    actions.push(Act::Send(i));
+                    if !c.after_tick {
+                        actions.push(Act::Send(i));
+                    }
                     continue;
                 }
                 if s.retries[i] > 0 {
@@ -1063,6 +1607,9 @@ impl Model for PintleModel {
                 }
             }
             actions.push(Act::Tick);
+            if s.jumps > 0 && self.next_session_expiry(s).is_some() {
+                actions.push(Act::Jump);
+            }
         }
         if s.regressions > 0 && s.now > START {
             actions.push(Act::Regress);
@@ -1124,6 +1671,7 @@ impl Model for PintleModel {
                     client: i as u8,
                     req: Prepared {
                         step: u8::MAX,
+                        session: s.clients[i].session.clone(),
                         seq: 0,
                         id: format!("{}-early-ack", SUBJECTS[i]),
                         holder: "worker".into(),
@@ -1142,7 +1690,25 @@ impl Model for PintleModel {
                     req,
                 });
             }
-            Act::Tick => s.now += STEP,
+            Act::Tick => {
+                s.now += STEP;
+                Self::clock_moved(&mut s);
+            }
+            Act::Jump => {
+                s.now = self.next_session_expiry(&s)?;
+                s.limit = s.now + STEP;
+                s.jumps -= 1;
+                Self::clock_moved(&mut s);
+            }
+            Act::Reopen(i) => {
+                let mut client = s.clients[i].clone();
+                let current = client.current.take()?;
+                client.session.clear();
+                client.resume = Some(current.op);
+                self.prepare(&mut client, i, current.step + 1, Op::Open);
+                s.clients[i] = client;
+                s.reopens -= 1;
+            }
             Act::Regress => {
                 s.now -= STEP;
                 s.regressions -= 1;
@@ -1169,6 +1735,8 @@ impl Model for PintleModel {
             Property::always("SE2", |_, s| !violated(s, "SE2")),
             Property::always("C1", |_, s| !violated(s, "C1")),
             Property::always("W3", |_, s| !violated(s, "W3")),
+            Property::always("W2", |_, s| !violated(s, "W2")),
+            Property::always("SE3", |m: &Self, s: &State| m.owner_can_release(s)),
             // W1: an eligible waiter on a free slot is never stranded. Either the
             // transaction that freed it granted it, or the alarm is already due.
             Property::always("W1", |m: &Self, s: &State| {
@@ -1231,10 +1799,34 @@ impl Model for PintleModel {
             Property::sometimes("reach:wait-expired", |_, s: &State| {
                 s.ghost.events.contains("wait-expired")
             }),
+            Property::sometimes("reach:queue-second-grant", |_, s: &State| {
+                s.ghost.events.contains("queue-second-grant")
+            }),
+            Property::sometimes("reach:try-behind-queue", |_, s: &State| {
+                s.ghost.events.contains("try-behind-queue")
+            }),
+            Property::sometimes("reach:session-expired", |_, s: &State| {
+                s.ghost.events.contains("session-expired")
+            }),
+            Property::sometimes("reach:session-cleaned", |_, s: &State| {
+                s.ghost.events.contains("session-cleaned")
+            }),
+            Property::sometimes("reach:open-exhausted", |_, s: &State| {
+                s.ghost.events.contains("open-exhausted")
+            }),
+            Property::sometimes("reach:owner-used-reserved-slot", |_, s: &State| {
+                s.ghost.events.contains("owner-used-reserved-slot")
+            }),
+            Property::sometimes("reach:last-position-refused", |_, s: &State| {
+                s.ghost.events.contains("last-position-refused")
+            }),
+            Property::sometimes("reach:release-at-last-position", |_, s: &State| {
+                s.ghost.events.contains("release-at-last-position")
+            }),
             // W5: once time has run out and no request is in flight, nothing due
             // or eligible is still pending. Alarms alone must get there.
-            Property::eventually("W5", |m: &Self, s: &State| {
-                s.now == m.config.max_time
+            Property::eventually("W5", |_, s: &State| {
+                s.now >= s.limit
                     && !s.net.iter().any(|msg| matches!(msg, Msg::Request { .. }))
                     && s.stores.iter().all(|store| {
                         let free = free_at(store, s.now);
@@ -1261,9 +1853,20 @@ pub struct Report {
 }
 
 fn run(config: Config, stop_at: Option<&'static str>) -> Report {
+    run_model(PintleModel::new(config), stop_at)
+}
+
+/// Run any model breadth first, optionally stopping at the first
+/// counterexample to `stop_at`.
+fn run_model<M>(model: M, stop_at: Option<&'static str>) -> Report
+where
+    M: Model + Send + Sync + 'static,
+    M::State: Clone + std::fmt::Debug + std::hash::Hash + PartialEq + Send + Sync + 'static,
+    M::Action: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
     use stateright::{Checker, HasDiscoveries};
     let started = std::time::Instant::now();
-    let mut builder = PintleModel::new(config)
+    let mut builder = model
         .checker()
         .threads(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if let Some(property) = stop_at {
