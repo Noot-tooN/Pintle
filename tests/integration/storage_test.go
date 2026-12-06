@@ -23,7 +23,13 @@ function files(dir) {
 
 func localRecords(t *testing.T, root, state string) map[string]map[string]string {
 	t.Helper()
-	requireWrangler(t, "inspects Wrangler SQLite records")
+	if nativeTarget() {
+		rows := nativeRecords(t, state)
+		if len(rows) == 0 {
+			t.Fatal("no authority state files found")
+		}
+		return rows
+	}
 	script := localDatabases + `
 const result = {};
 for (const path of files(state)) {
@@ -57,9 +63,12 @@ console.log(JSON.stringify(result));`
 // authority OFFLINE, after opening its session, then restart the actual Wasm.
 func seedLocalCounters(t *testing.T, h *sessionHarness, fence, revision string) {
 	t.Helper()
-	requireWrangler(t, "seeds Wrangler SQLite records")
 	if h.r.cmd != nil {
-		t.Fatal("counter setup requires stopped Wrangler")
+		t.Fatal("counter setup requires a stopped runtime")
+	}
+	if nativeTarget() {
+		seedNativeCounters(t, h.state, fence, revision)
+		return
 	}
 	script := localDatabases + `
 const paths = files(state).filter(path => {

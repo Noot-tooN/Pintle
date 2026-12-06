@@ -51,6 +51,13 @@ and replaces the authority's single pending timer task. When it fires, it runs
 `waiting::drive_with_tokens` in one transaction, wakes held waiters, and
 schedules the next wake-up. A failed timer transition retries after one second.
 
+Timer runs follow Durable Object alarm semantics. Replacing a timer cancels it
+only while it is still sleeping; a run that has started always completes. Runs
+for one authority never overlap: each holds the authority's alarm turn for its
+whole duration, and a timer that fires meanwhile waits its turn. An extra run is
+harmless because it only acts on work that is due. Requests never take the
+alarm turn, so the timer-slot-then-records lock order is unchanged.
+
 Scheduling is read-then-arm, and it must be atomic among schedulers. An
 earlier version read the next wake-up, released the records lock, then
 replaced the timer. Two requests could then interleave so that a stale read
@@ -104,10 +111,38 @@ made on first use, so a restart or a reload after eviction gets a new one, as a
 reconstructed Durable Object does. No identity, resource, request ID, capability
 or raw error is logged.
 
-**Not served natively yet:** the test-only scheduler used by the instrumented
-suites.
+**Fault injection.** Built with the `test-hooks` feature, the native server
+implements the Worker's test controller protocol (`src/schedule.rs`, mirroring
+`crates/cloudflare/src/schedule.rs`). With `PINTLE_TEST_SCHEDULER` set to a
+loopback controller and an `x-pintle-test-call` header on the request, it stops
+at the same named checkpoints (`gateway_start`, `before_dispatch`,
+`authority_start`, `before_commit`, `after_commit`, `after_sync`,
+`wait_registered`, `wait_wake`, `deadline_timer`, `before_response`,
+`gateway_response`, and `alarm_start`/`alarm_done` for timer runs under the call
+`alarm`). It takes logical time from each directive and injects the same faults
+inside the transaction: a failing read of a named key, or a storage or callback
+error after the Nth write. Write positions match the Worker's one for one,
+because both run the same gateway transaction body. The gateway and the
+authority keep separate schedules for one call, as the Worker's gateway and
+Durable Object do. `PINTLE_TEST_REAL_ALARM=true` arms due timers after 20 ms.
+A normal build contains none of this: it ignores both the variable and the
+header, has no controller client, and its fault type has no values.
 
 ## Evidence
+
+`./bin/just test-native-hardening` builds the `test-hooks` server into its own
+target directory and runs all 23 instrumented suites against it with
+`PINTLE_TEST_TARGET=native`: `TestMutexStorage`, `TestMutexSchedules`,
+`TestLeaseDeterministic`, `TestSessionDeterministic`,
+`TestSessionDeterministicAlarm`, every `TestP2*` and `TestP4*` suite,
+`TestP3CredentialTimeBoundaries`, `TestSingleflightStorage` and
+`TestSingleflightCacheFillProcesses`. They cover rollback after every write
+position with complete record comparisons, controlled admission and response
+orders, deadline edges, real timer handoffs and restarts, and counter precision
+up to 2^64 − 1. Where the Wrangler path inspects or seeds SQLite, the native
+path reads or rewrites the server's JSON state files offline, so no assertion is
+skipped. `TestDefaultBuildIgnoresTestController` still runs against the normal
+build and proves it ignores the controller.
 
 `./bin/just test-native` runs 18 integration suites against the native server
 with the race detector: `TestProtocol`, `TestLeaseSDK`, `TestSessionSDK`,
@@ -133,8 +168,9 @@ startup scan disabled, the restart case fails, so it does exercise the scan.
 `TestNativeStateDirectoryLock` starts a second server on a held directory and
 requires it to exit with the lock error while the first keeps serving.
 
-Unit tests cover all-or-nothing transitions, the name-to-path mapping and the
-exclusive lock. `stale_schedule_cannot_cancel_a_newer_timer` drives the race
+Unit tests cover all-or-nothing transitions, the name-to-path mapping, the
+exclusive lock, eviction and reload, and the timer semantics: a sleeping timer
+is cancelled when replaced, and a started run completes. `stale_schedule_cannot_cancel_a_newer_timer` drives the race
 through a test seam: it pauses one scheduler between its read and its arm,
 commits newer state, and requires a second scheduler to stay blocked until the
 first arms, then requires the newer state's timer to win. Against the earlier
@@ -142,8 +178,6 @@ read-then-release code it fails.
 
 ## Untested or unsupported
 
-- **No fault injection.** The instrumented suites need the Worker's test
-  scheduler. Rollback on the native server is covered only by unit tests.
 - **A slow disk still serializes one resource.** File I/O no longer blocks other
   tasks on a worker thread, but each resource's commits wait for its own disk
   write, by design.

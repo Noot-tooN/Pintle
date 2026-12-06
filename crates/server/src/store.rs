@@ -6,6 +6,7 @@
 //! stalls other tasks on the same worker thread. The authority's records lock
 //! stays held across the write, which keeps commits serialized per resource and
 //! ordered before they become visible.
+use crate::schedule::Fault;
 use pintle_core::Transaction;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,11 @@ const SEGMENT: usize = 200;
 pub struct Tx<'a> {
     base: &'a Records,
     writes: Records,
+    /// Test builds only: a fault to inject, and the writes made so far.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    fault: Option<Fault>,
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    count: u8,
 }
 impl Tx<'_> {
     /// Whether the authority has any state, committed or in this transaction.
@@ -33,35 +39,71 @@ impl Tx<'_> {
 }
 impl Transaction for Tx<'_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(Fault::Read { key: failed }) = &self.fault
+            && key == failed
+        {
+            return Err("injected storage read failure".into());
+        }
         Ok(self.writes.get(key).or_else(|| self.base.get(key)).cloned())
     }
     fn put(&mut self, key: &str, value: &str) -> Result<(), String> {
         self.writes.insert(key.into(), value.into());
+        self.count = self.count.saturating_add(1);
+        #[cfg(feature = "test-hooks")]
+        match &self.fault {
+            // The Worker forces a real SQLite constraint error at this position;
+            // both abort the whole transaction.
+            Some(Fault::Sql { after_write }) if *after_write == self.count => {
+                return Err("injected storage write failure".into());
+            }
+            Some(Fault::Error { after_write }) if *after_write == self.count => {
+                return Err("injected Rust callback error".into());
+            }
+            _ => {}
+        }
         Ok(())
     }
 }
 
 /// The authority's single pending timer and the delay it was armed with.
+///
+/// Dropping a `Timer` cancels it only while it is still sleeping. A run that
+/// has started always completes, as a Durable Object alarm handler does; an
+/// extra run is harmless because it only acts on work that is due.
 pub struct Timer {
     // Read by tests to check which schedule won.
     #[cfg_attr(not(test), allow(dead_code))]
     delay: u64,
-    task: tokio::task::JoinHandle<()>,
+    _cancel: tokio::sync::oneshot::Sender<()>,
 }
 impl Timer {
-    pub fn new(delay: u64, task: tokio::task::JoinHandle<()>) -> Self {
-        Self { delay, task }
+    /// Spawn `run` after `delay` ms unless the returned timer is dropped first.
+    pub fn spawn<F>(delay: u64, run: impl FnOnce() -> F + Send + 'static) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => run().await,
+                _ = cancelled => {}
+            }
+        });
+        Self {
+            delay,
+            _cancel: cancel,
+        }
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn delay(&self) -> u64 {
         self.delay
     }
 }
-/// Replace the timer in a locked slot, aborting the one it displaces.
+/// Replace the timer in a locked slot, cancelling the one it displaces if it
+/// has not started running.
 pub fn replace_timer(slot: &mut Option<Timer>, next: Option<Timer>) {
-    if let Some(old) = std::mem::replace(slot, next) {
-        old.task.abort();
-    }
+    *slot = next;
 }
 
 pub struct Authority {
@@ -71,6 +113,9 @@ pub struct Authority {
     changed: watch::Sender<u64>,
     subscribers: AtomicUsize,
     timer: Mutex<Option<Timer>>,
+    /// Held for a whole timer run, so runs never overlap, as Durable Object
+    /// alarm handlers never do. Requests never take it.
+    alarm: tokio::sync::Mutex<()>,
     /// Random diagnostic marker for metrics, made on first use.
     instance: OnceLock<String>,
 }
@@ -95,6 +140,7 @@ impl Authority {
             changed: watch::channel(0).0,
             subscribers: AtomicUsize::new(0),
             timer: Mutex::new(None),
+            alarm: tokio::sync::Mutex::new(()),
             instance: OnceLock::new(),
         })
     }
@@ -106,10 +152,21 @@ impl Authority {
         notify: bool,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.transact_with(notify, None, f)
+    }
+    /// `transact` with an injected fault (test builds; always `None` otherwise).
+    pub fn transact_with<T>(
+        &self,
+        notify: bool,
+        fault: Option<Fault>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut records = lock(&self.records);
         let mut tx = Tx {
             base: &records,
             writes: Records::new(),
+            fault,
+            count: 0,
         };
         let out = f(&mut tx)?;
         let writes = tx.writes;
@@ -133,6 +190,8 @@ impl Authority {
         f(&Tx {
             base: &records,
             writes: Records::new(),
+            fault: None,
+            count: 0,
         })
     }
     /// Register interest before the transaction that might enqueue a wait, so a
@@ -155,6 +214,10 @@ impl Authority {
             receiver: self.changed.subscribe(),
             authority: self.clone(),
         })
+    }
+    /// Wait for this authority's turn to run its timer transition.
+    pub async fn alarm_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.alarm.lock().await
     }
     /// This in-memory authority's diagnostic marker. A reload after eviction or a
     /// restart gets a new one, as a reconstructed Durable Object does.
@@ -425,6 +488,39 @@ mod tests {
                 assert_eq!(tx.get("fence")?.as_deref(), Some("1"));
                 Ok(())
             })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_sleeping_timer_cancels_it() {
+        let (ran, mut ran_rx) = tokio::sync::mpsc::unbounded_channel();
+        let timer = Timer::spawn(50, move || async move {
+            ran.send(()).unwrap();
+        });
+        drop(timer);
+        let fired =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ran_rx.recv()).await;
+        assert!(!matches!(fired, Ok(Some(()))), "a cancelled timer ran");
+    }
+
+    /// A Durable Object alarm handler that has started always completes, even if
+    /// a new alarm is set meanwhile. Replacing a running timer must not abort it.
+    #[tokio::test]
+    async fn dropping_a_started_timer_lets_it_finish() {
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let (finished, finished_rx) = tokio::sync::oneshot::channel();
+        let timer = Timer::spawn(0, move || async move {
+            started.send(()).unwrap();
+            resume_rx.await.unwrap();
+            finished.send(()).unwrap();
+        });
+        started_rx.await.unwrap();
+        drop(timer);
+        resume.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), finished_rx)
+            .await
+            .expect("a started timer run was aborted")
             .unwrap();
     }
 

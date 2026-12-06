@@ -70,6 +70,7 @@ check-core:
 check: check-proto check-core staging-check
     ./bin/just --fmt --check
     ./bin/cargo clippy --locked -p pintle-protocol -p pintle-proto-gen -p pintle-server --all-targets -- -D warnings
+    ./bin/cargo clippy --locked -p pintle-server --all-targets --features test-hooks --target-dir target/test-hooks -- -D warnings
     ./bin/cargo clippy --locked -p pintle-cloudflare --target wasm32-unknown-unknown -- -D warnings
     ./bin/cargo clippy --locked -p pintle-cloudflare --target wasm32-unknown-unknown --features test-hooks -- -D warnings
     ./bin/go vet ./sdk/go/... ./examples/... ./tools/proto-compat ./tests/integration ./tests/hosted
@@ -117,6 +118,12 @@ test-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministi
     # This deadline covers the entire package, including repeated Worker restarts.
     ./bin/go test -race -tags=testhooks -count=1 -timeout=12m -v ./tests/integration -run "$1"
 
+# Run controlled-clock/fault tests against a native server built with test hooks.
+# The hooks binary has its own target directory, so the normal binary is untouched.
+test-native-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministic|TestSessionDeterministic|TestP2|TestP3CredentialTimeBoundaries|TestP4|TestSingleflightStorage|TestSingleflightCacheFillProcesses':
+    ./bin/cargo build --locked -p pintle-server --features test-hooks --target-dir target/test-hooks
+    PINTLE_TEST_TARGET=native PINTLE_SERVER_BIN="$PWD/target/test-hooks/debug/pintle-server" ./bin/go test -race -tags=testhooks -count=1 -timeout=12m -v ./tests/integration -run "$1"
+
 # Run the complete local verification suite, sequentially against shared Wasm artifacts.
 test:
     ./bin/node --test tools/staging-invocations.test.mjs
@@ -127,6 +134,7 @@ test:
     ./bin/just test-sdk
     ./bin/just test-runtime
     ./bin/just test-native
+    ./bin/just test-native-hardening
     ./bin/just test-hardening
 
 # Build the actual example as a consumer outside the repository's Go module.

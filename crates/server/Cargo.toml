@@ -9,9 +9,15 @@ publish.workspace = true
 name = "pintle-server"
 path = "src/main.rs"
 
+[features]
+# Test-only controller checkpoints, logical time and fault injection, mirroring
+# pintle-cloudflare's feature of the same name. Never enable in a deployment.
+test-hooks = ["dep:serde", "tokio/io-util"]
+
 [dependencies]
 pintle-core = { path = "../core" }
 pintle-gateway = { path = "../gateway" }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 bytes = "=1.12.1"
 getrandom = "=0.3.4"

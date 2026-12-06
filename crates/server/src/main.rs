@@ -3,6 +3,7 @@
 //! per resource.
 //! Development and test backend; see ADR-025 for scope and limits.
 mod metrics;
+mod schedule;
 mod store;
 
 use bytes::Bytes;
@@ -16,6 +17,7 @@ use pintle_gateway::routing::{self, Service};
 use pintle_gateway::singleflight as flights;
 use pintle_gateway::transport::{self, BodyBuffer, Config, Headers};
 use pintle_gateway::{RpcError, RpcResult, check_deadline, expired, invalid, unavailable};
+use schedule::{Schedule, now_ms};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -27,11 +29,6 @@ const TIMER_RETRY_MS: u64 = 1_000;
 /// How often idle authorities are dropped from memory (persistent mode only).
 const EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
 fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
@@ -68,8 +65,8 @@ struct Server {
 
 /// Schedule the authority's next time-driven transition, replacing any
 /// earlier timer. This is the native replacement for Durable Object alarms.
-fn schedule(authority: &Arc<Authority>) -> Result<(), String> {
-    schedule_with(authority, |tx| wire::next_wakeup_delay(tx, now_ms()), || {})
+fn schedule(authority: &Arc<Authority>, now: u64) -> Result<(), String> {
+    schedule_with(authority, |tx| wire::next_wakeup_delay(tx, now), || {})
 }
 /// Read-then-arm, atomic among schedulers.
 ///
@@ -93,35 +90,42 @@ fn schedule_with(
     let mut slot = authority.timer_slot();
     let delay = authority.read(read)?;
     between();
-    store::replace_timer(&mut slot, delay.map(|ms| timer(authority, ms)));
+    store::replace_timer(
+        &mut slot,
+        delay.map(|ms| timer(authority, schedule::timer_delay(ms))),
+    );
     Ok(())
 }
 fn timer(authority: &Arc<Authority>, ms: u64) -> store::Timer {
     let target = authority.clone();
-    store::Timer::new(
-        ms,
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            fire(&target);
-        }),
-    )
+    store::Timer::spawn(ms, move || async move { fire(&target).await })
 }
-fn fire(authority: &Arc<Authority>) {
-    let result = authority.transact(true, |tx| {
-        waiting::drive_with_tokens(tx, now_ms(), &mut new_token)
-    });
-    let status = if matches!(result, Ok(None)) { 200 } else { 500 };
-    authority_metric(authority, "alarm", status);
-    let rescheduled = match result {
-        Ok(None) => schedule(authority),
-        Ok(Some(_)) | Err(_) => Err("timer transition failed".into()),
-    };
-    if rescheduled.is_err() {
+/// One timer run: the native counterpart of the Worker's alarm handler.
+async fn fire(authority: &Arc<Authority>) {
+    let _turn = authority.alarm_turn().await;
+    let ok = alarm(authority, &mut Schedule::alarm()).await.is_ok();
+    authority_metric(authority, "alarm", if ok { 200 } else { 500 });
+    if !ok {
         // A retry timer is never `None`, so it cannot hide pending work; when
         // it fires it reschedules from the committed state.
         let mut slot = authority.timer_slot();
-        store::replace_timer(&mut slot, Some(timer(authority, TIMER_RETRY_MS)));
+        store::replace_timer(
+            &mut slot,
+            Some(timer(authority, schedule::timer_delay(TIMER_RETRY_MS))),
+        );
     }
+}
+async fn alarm(authority: &Arc<Authority>, clock: &mut Schedule) -> Result<(), String> {
+    let fault = clock.at("alarm_start").await?;
+    let result = authority.transact_with(true, fault, |tx| {
+        waiting::drive_with_tokens(tx, clock.now(), &mut new_token)
+    })?;
+    if result.is_some() {
+        return Err("timer clock unavailable".into());
+    }
+    schedule(authority, clock.now())?;
+    clock.at("alarm_done").await?;
+    Ok(())
 }
 
 async fn read_body(body: Incoming, headers: &HeaderMap) -> RpcResult<Vec<u8>> {
@@ -143,15 +147,23 @@ async fn rpc(server: &Server, req: Request<Incoming>) -> RpcResult<Vec<u8>> {
     let (parts, body) = req.into_parts();
     let headers = HttpHeaders(&parts.headers);
     transport::transport_headers(parts.method == Method::POST, &headers)?;
+    let mut clock =
+        Schedule::request(headers.header("x-pintle-test-call")?).map_err(|_| unavailable())?;
+    clock.at("gateway_start").await.map_err(|_| unavailable())?;
     let duration = transport::timeout(&headers)?;
-    let deadline = now_ms().saturating_add(duration);
+    let deadline = clock.now().saturating_add(duration);
+    let timer = clock.clone().timeout(duration);
     let work = async {
-        check_deadline(now_ms(), deadline)?;
-        let identity = transport::authenticate(&headers, &server.config, now_ms())?;
+        check_deadline(clock.now(), deadline)?;
+        let identity = transport::authenticate(&headers, &server.config, clock.now())?;
         let bytes = read_body(body, &parts.headers).await?;
         let resource = routing::resource(service, method, &bytes)?;
         routing::authorize(&identity, &resource)?;
-        check_deadline(now_ms(), deadline)?;
+        clock
+            .at("before_dispatch")
+            .await
+            .map_err(|_| unavailable())?;
+        check_deadline(clock.now(), deadline)?;
         let name = routing::authority_name(
             &identity.tenant,
             &resource.namespace,
@@ -159,30 +171,59 @@ async fn rpc(server: &Server, req: Request<Incoming>) -> RpcResult<Vec<u8>> {
             &resource.key,
         )?;
         let authority = server.authorities.get(&name).map_err(|_| unavailable())?;
-        let result = if service == Service::Singleflight {
-            execute_flight(&authority, method, &bytes, &identity.subject, deadline)
-        } else {
-            execute(
-                &authority,
-                service,
-                method,
-                &bytes,
-                identity.subject,
-                deadline,
-            )
-            .await
-        };
+        let mut local = clock.authority();
+        let result = authority_call(
+            &authority,
+            &mut local,
+            service,
+            method,
+            &bytes,
+            identity.subject,
+            deadline,
+        )
+        .await;
         authority_metric(&authority, "fetch", status_of(&result));
-        result
+        let encoded = result?;
+        clock
+            .at("gateway_response")
+            .await
+            .map_err(|_| unavailable())?;
+        check_deadline(clock.now(), deadline)?;
+        Ok(encoded)
     };
-    match tokio::time::timeout(Duration::from_millis(duration), work).await {
-        Ok(result) => result,
-        Err(_) => Err(expired()),
+    tokio::select! {
+        result = work => result,
+        fired = timer => {
+            fired.map_err(|_| unavailable())?;
+            Err(expired())
+        }
     }
+}
+
+/// The authority side of one request, with the Worker's checkpoints.
+async fn authority_call(
+    authority: &Arc<Authority>,
+    clock: &mut Schedule,
+    service: Service,
+    method: &str,
+    bytes: &[u8],
+    subject: String,
+    deadline: u64,
+) -> RpcResult<Vec<u8>> {
+    clock
+        .at("authority_start")
+        .await
+        .map_err(|_| unavailable())?;
+    check_deadline(clock.now(), deadline)?;
+    if service == Service::Singleflight {
+        return execute_flight(authority, clock, method, bytes, &subject, deadline).await;
+    }
+    execute(authority, clock, service, method, bytes, subject, deadline).await
 }
 
 async fn execute(
     authority: &Arc<Authority>,
+    clock: &mut Schedule,
     service: Service,
     method: &str,
     bytes: &[u8],
@@ -200,47 +241,65 @@ async fn execute(
     } else {
         None
     };
-    check_deadline(now_ms(), deadline)?;
+    let fault = clock.at("before_commit").await.map_err(|_| unavailable())?;
+    check_deadline(clock.now(), deadline)?;
+    // Time is sampled inside the authority lock, so commits are time-ordered.
     let mut reply = authority
-        .transact(true, |tx| {
+        .transact_with(true, fault, |tx| {
             wire::transact(
                 tx,
                 semaphore,
                 &subject,
                 &input.operation,
-                now_ms(),
+                clock.now(),
                 &mut new_token,
             )
         })
         .map_err(|_| unavailable())?;
-    schedule(authority).map_err(|_| unavailable())?;
+    clock.at("after_commit").await.map_err(|_| unavailable())?;
+    // Persistence already synced inside the transaction.
+    clock.at("after_sync").await.map_err(|_| unavailable())?;
+    schedule(authority, clock.now()).map_err(|_| unavailable())?;
     if let Some(subscription) = subscription.as_mut() {
-        let hold = wire::hold_ms(deadline, now_ms());
-        let timer = tokio::time::sleep(Duration::from_millis(hold));
+        clock
+            .at("wait_registered")
+            .await
+            .map_err(|_| unavailable())?;
+        let hold = wire::hold_ms(deadline, clock.now());
+        let timer = clock.clone().timeout(hold);
         tokio::pin!(timer);
         while wire::is_pending(&reply) && hold > 0 {
             tokio::select! {
                 _ = subscription.changed() => {}
-                _ = &mut timer => break,
+                fired = &mut timer => {
+                    fired.map_err(|_| unavailable())?;
+                    break;
+                }
             }
-            check_deadline(now_ms(), deadline)?;
+            clock.at("wait_wake").await.map_err(|_| unavailable())?;
+            check_deadline(clock.now(), deadline)?;
             reply = authority
                 .transact(false, |tx| {
-                    wire::recheck(tx, &subject, &input.operation, now_ms())
+                    wire::recheck(tx, &subject, &input.operation, clock.now())
                 })
                 .map_err(|_| unavailable())?;
         }
     }
     let encoded = wire::encode(reply, &input)?;
-    check_deadline(now_ms(), deadline)?;
+    clock
+        .at("before_response")
+        .await
+        .map_err(|_| unavailable())?;
+    check_deadline(clock.now(), deadline)?;
     Ok(encoded)
 }
 
 /// One singleflight transaction. Recovery windows are enforced on access, so
 /// singleflight needs no timer. As on the Worker, an authority that already has
 /// state but no flight record fails rather than reissuing generation one.
-fn execute_flight(
+async fn execute_flight(
     authority: &Arc<Authority>,
+    clock: &mut Schedule,
     method: &str,
     bytes: &[u8],
     subject: &str,
@@ -252,16 +311,22 @@ fn execute_flight(
     } else {
         String::new()
     };
-    check_deadline(now_ms(), deadline)?;
+    let fault = clock.at("before_commit").await.map_err(|_| unavailable())?;
+    check_deadline(clock.now(), deadline)?;
     let reply = authority
-        .transact(false, |tx| {
+        .transact_with(false, fault, |tx| {
             let initialized = tx.has_records();
-            flights::transact(tx, initialized, now_ms(), subject, action, &nonce)
+            flights::transact(tx, initialized, clock.now(), subject, action, &nonce)
         })
         .map_err(|_| unavailable())?;
-    let encoded = flights::encode(method, reply.map_err(flights::rejection)?)?;
-    check_deadline(now_ms(), deadline)?;
-    Ok(encoded)
+    clock.at("after_commit").await.map_err(|_| unavailable())?;
+    clock.at("after_sync").await.map_err(|_| unavailable())?;
+    clock
+        .at("before_response")
+        .await
+        .map_err(|_| unavailable())?;
+    check_deadline(clock.now(), deadline)?;
+    flights::encode(method, reply.map_err(flights::rejection)?)
 }
 
 /// Record one authority invocation for metrics.
@@ -326,17 +391,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "127.0.0.1:8787".into());
     let dir = vars.get("PINTLE_STATE_DIR").map(std::path::PathBuf::from);
     metrics::configure(vars.get("PINTLE_METRICS").is_some_and(|v| v == "true"));
+    let config = EnvConfig(vars);
+    schedule::configure(&config)?;
     // Held for the process lifetime: one server per state directory.
     let _state_lock = dir.as_deref().map(store::lock_dir).transpose()?;
     let server = Arc::new(Server {
-        config: EnvConfig(vars),
+        config,
         authorities: Authorities::new(dir),
     });
     // Resume timers for persisted authorities, so pending waits and expiry
     // still progress after a restart without client traffic.
     for name in server.authorities.persisted()? {
         let authority = server.authorities.get(&name)?;
-        schedule(&authority)?;
+        schedule(&authority, now_ms())?;
     }
     let sweeper = server.clone();
     tokio::spawn(async move {

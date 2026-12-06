@@ -19,7 +19,9 @@ import (
 // is exposed by the service, and no extra package/global runtime is needed.
 func sessionStats(t *testing.T, root, state string) []object {
 	t.Helper()
-	requireWrangler(t, "inspects Wrangler SQLite records")
+	if nativeTarget() {
+		return nativeSessionStats(t, state)
+	}
 	script := `import{DatabaseSync}from'node:sqlite';import{readdirSync}from'node:fs';import{join}from'node:path';
  const out=[];function walk(p){for(const e of readdirSync(p,{withFileTypes:true})){const f=join(p,e.name);if(e.isDirectory())walk(f);else if(e.name.endsWith('.sqlite')){const db=new DatabaseSync(f,{readOnly:true});if(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='records'").get().n){const rows=db.prepare("SELECT key,value FROM records").all();let sessions=0,receipts=0,pending=0;for(const r of rows){if(r.key.startsWith('session/')&&r.value!=='null'){sessions++;const entries=Object.values(JSON.parse(r.value).entries);receipts+=entries.length;pending+=entries.filter(c=>c.waiting?.state==="Pending").length;}}out.push({rows:rows.length,sessions,receipts,pending,bytes:rows.reduce((n,r)=>n+r.key.length+r.value.length,0),allocated:db.prepare('PRAGMA page_count').get().page_count*db.prepare('PRAGMA page_size').get().page_size,fence:rows.find(r=>r.key==='fence')?.value??'0'});}db.close();}}}walk(process.argv[1]);console.log(JSON.stringify(out));`
 	cmd := exec.Command(filepath.Join(root, "bin/node"), "--no-warnings", "--input-type=module", "-e", script, state)

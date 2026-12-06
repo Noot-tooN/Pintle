@@ -212,11 +212,13 @@ real code.
 ## P7 — Shared gateway and native server
 
 Status, 2026-12-06: `crates/gateway` holds the platform-neutral request path and
-the full local suite passes on the Worker with it. `crates/server` serves locks
-and semaphores natively; `./bin/just test-native` runs 16 integration suites
-against it. Singleflight, metrics and the instrumented fault suites are not yet
-native. See [ADR-025](adr/ADR-025-native-server-timers.md) for the alarm
-replacement and what remains untested.
+the full local suite passes on the Worker with it. `crates/server` serves locks,
+semaphores and opt-in singleflight natively, with directory-synced persistence,
+idle-authority eviction and sanitized metrics. `./bin/just test-native` runs 18
+integration suites against it, and `./bin/just test-native-hardening` runs all 23
+instrumented fault-injection suites against its `test-hooks` build. See
+[ADR-025](adr/ADR-025-native-server-timers.md) for the alarm replacement and
+what remains untested.
 
 **Scope:** separate the platform-neutral request path from Cloudflare so another
 deployment can reuse it.

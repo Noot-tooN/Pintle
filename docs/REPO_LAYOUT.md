@@ -61,9 +61,11 @@ error mapping, and the synchronous steps inside each authority transaction.
 `transactionSync` wiring. `crates/server` is a native development server over
 the gateway: one serialized authority per resource, optional JSON-file
 persistence and timers in place of alarms
-([ADR-025](adr/ADR-025-native-server-timers.md)).
-`tests/integration/native_test.go` lets the integration suites target it with
-`PINTLE_TEST_TARGET=native`.
+([ADR-025](adr/ADR-025-native-server-timers.md)). Its `test-hooks` feature,
+like the Worker's, adds the test controller, logical time and fault injection
+(`src/schedule.rs`). `tests/integration/native_test.go` lets the integration
+suites target it with `PINTLE_TEST_TARGET=native`, and reads its JSON state
+files where the Wrangler path reads SQLite.
 
 ## P3 additions
 
