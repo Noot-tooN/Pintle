@@ -33,6 +33,28 @@ and replaces the authority's single pending timer task. When it fires, it runs
 `waiting::drive_with_tokens` in one transaction, wakes held waiters, and
 schedules the next wake-up. A failed timer transition retries after one second.
 
+Scheduling is read-then-arm, and it must be atomic among schedulers. An
+earlier version read the next wake-up, released the records lock, then
+replaced the timer. Two requests could then interleave so that a stale read
+(for example "nothing due", taken before another request queued a waiter)
+replaced the newer timer, and a pending waiter or expiry stalled until the
+next client request. The scheduler now holds the authority's timer slot across
+both the read of committed records and the replacement. Every commit is
+followed by its own scheduler, and whichever scheduler takes the slot last
+reads state that includes every earlier commit, so the armed timer always
+reflects the latest committed state. Lock order is timer slot, then records.
+Transactions take only the records lock, and the timer task holds no lock while
+it transacts, so the order cannot deadlock. A retry timer is never "nothing
+due", so it cannot hide pending work.
+
+**One server per state directory.** At startup, before scanning, the server
+takes an exclusive advisory lock (`File::try_lock`, an `flock` on Unix) on
+`PINTLE_STATE_DIR/.lock` and holds it for its lifetime. A second server on the
+same directory refuses to start, because it would be a second deciding
+authority for every resource there (CORRECTNESS.md B2). The lock is advisory:
+it does not stop a process that ignores it, and it does not cover network file
+systems whose `flock` is not coherent.
+
 The Worker also arms a 60-second fallback alarm before every mutation, because
 an alarm is separate durable state that a crash could lose. The native server
 has no separate scheduler state: a crash loses the process, and with it every
@@ -51,29 +73,44 @@ and the test-only scheduler used by the instrumented suites.
 
 ## Evidence
 
-`./bin/just test-native` runs 14 integration suites against the native server
+`./bin/just test-native` runs 16 integration suites against the native server
 with the race detector: `TestProtocol`, `TestLeaseSDK`, `TestSessionSDK`,
 `TestP2SDK`, `TestDefaultBuildIgnoresTestController`,
 `TestSecurityP2PrincipalBoundaries`, `TestSecurityConfigurationBoundaries`,
 `TestP3StaticAuthAndTransport`, `TestP3StaticConfigurationFailsClosed`,
 `TestSDKWithLease`, `TestSDKExamples`, `TestHostedSuiteLocally`,
-`TestHostedLifecycleLocally` and `TestHostedCapacityLocally`. They cover lost
+`TestHostedLifecycleLocally`, `TestHostedCapacityLocally`,
+`TestNativeTimerOnlyProgress` and `TestNativeStateDirectoryLock`. They cover lost
 replies with process restarts, FIFO handoff across a restart, waiter and
-session limits, and expiry handoff. Unit tests cover all-or-nothing transitions
-and the name-to-path mapping. Checks that read Wrangler's SQLite files or debug
-log are skipped on the native target and say so.
+session limits, and expiry handoff. Checks that read Wrangler's SQLite files or
+debug log are skipped on the native target and say so.
+
+`TestNativeTimerOnlyProgress` queues a waiter behind a 3-second lease, lets
+its Acquire return Pending, then sends no further request. It observes the
+grant in the persisted state file, because any RPC, even a status query, would
+drive the queue inside its own transaction. It passes both with the server
+running and with the server replaced while the waiter is pending. With the
+startup scan disabled, the restart case fails, so it does exercise the scan.
+`TestNativeStateDirectoryLock` starts a second server on a held directory and
+requires it to exit with the lock error while the first keeps serving.
+
+Unit tests cover all-or-nothing transitions, the name-to-path mapping and the
+exclusive lock. `stale_schedule_cannot_cancel_a_newer_timer` drives the race
+through a test seam: it pauses one scheduler between its read and its arm,
+commits newer state, and requires a second scheduler to stay blocked until the
+first arms, then requires the newer state's timer to win. Against the earlier
+read-then-release code it fails.
 
 ## Untested or unsupported
 
-- **No deterministic test of timer-only progress.** Nothing yet checks that a
-  waiter is granted, or expires, with no client traffic at all, including after
-  a restart that relies on the startup scan. The hosted expiry handoff passes,
-  but a client is polling in that scenario.
 - **No fault injection.** The instrumented suites need the Worker's test
   scheduler. Rollback on the native server is covered only by unit tests.
-- **One process per state directory.** Nothing prevents two servers from
-  sharing a directory, which would create two authorities for one resource
-  (CORRECTNESS.md B2). Do not do this.
+- **Blocking file I/O on async workers.** Persistence writes and syncs a file
+  while holding the authority's records lock, directly on a Tokio worker
+  thread. A slow disk stalls that worker and every request for the same
+  resource. Acceptable for a development server; a production backend should
+  move storage I/O off the async workers.
+- **Advisory directory lock only.** See above.
 - **Unbounded authority cache.** Authorities stay in memory once loaded.
 - **Durability is one local file.** No replication. The rename is not followed
   by a directory sync.

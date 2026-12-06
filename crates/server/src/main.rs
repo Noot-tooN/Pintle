@@ -64,19 +64,42 @@ struct Server {
 /// Schedule the authority's next time-driven transition, replacing any
 /// earlier timer. This is the native replacement for Durable Object alarms.
 fn schedule(authority: &Arc<Authority>) -> Result<(), String> {
-    let delay = authority.read(|tx| wire::next_wakeup_delay(tx, now_ms()))?;
-    arm(authority, delay);
+    schedule_with(authority, |tx| wire::next_wakeup_delay(tx, now_ms()), || {})
+}
+/// Read-then-arm, atomic among schedulers.
+///
+/// Every committed transition is followed by its own call here. The timer slot
+/// stays locked across the read of committed records and the replacement, so
+/// two schedulers cannot interleave: whichever takes the slot later reads
+/// records that include every commit made before it took the slot, and arms
+/// last. A commit made after that read has its own scheduler, which takes the
+/// slot later still. So the timer left armed always comes from a read after the
+/// latest commit, and a stale read (for example `None` before a waiter queued)
+/// can never replace a newer timer.
+///
+/// Lock order is timer slot, then records. Transactions take only the records
+/// lock, and `fire` holds no lock while it transacts, so this cannot deadlock.
+/// `between` is a test seam that runs after the read, while the slot is held.
+fn schedule_with(
+    authority: &Arc<Authority>,
+    read: impl FnOnce(&store::Tx<'_>) -> Result<Option<u64>, String>,
+    between: impl FnOnce(),
+) -> Result<(), String> {
+    let mut slot = authority.timer_slot();
+    let delay = authority.read(read)?;
+    between();
+    store::replace_timer(&mut slot, delay.map(|ms| timer(authority, ms)));
     Ok(())
 }
-fn arm(authority: &Arc<Authority>, delay: Option<u64>) {
-    let task = delay.map(|ms| {
-        let authority = authority.clone();
+fn timer(authority: &Arc<Authority>, ms: u64) -> store::Timer {
+    let target = authority.clone();
+    store::Timer::new(
+        ms,
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            fire(&authority);
-        })
-    });
-    authority.set_timer(task);
+            fire(&target);
+        }),
+    )
 }
 fn fire(authority: &Arc<Authority>) {
     let result = authority.transact(true, |tx| {
@@ -87,7 +110,10 @@ fn fire(authority: &Arc<Authority>) {
         Ok(Some(_)) | Err(_) => Err("timer transition failed".into()),
     };
     if rescheduled.is_err() {
-        arm(authority, Some(TIMER_RETRY_MS));
+        // A retry timer is never `None`, so it cannot hide pending work; when
+        // it fires it reschedules from the committed state.
+        let mut slot = authority.timer_slot();
+        store::replace_timer(&mut slot, Some(timer(authority, TIMER_RETRY_MS)));
     }
 }
 
@@ -244,6 +270,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:8787".into());
     let dir = vars.get("PINTLE_STATE_DIR").map(std::path::PathBuf::from);
+    // Held for the process lifetime: one server per state directory.
+    let _state_lock = dir.as_deref().map(store::lock_dir).transpose()?;
     let server = Arc::new(Server {
         config: EnvConfig(vars),
         authorities: Authorities::new(dir),
@@ -278,5 +306,60 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(a, new_token().unwrap());
+    }
+
+    fn recorded_delay(tx: &store::Tx<'_>) -> Result<Option<u64>, String> {
+        use pintle_core::Transaction;
+        Ok(tx.get("delay")?.map(|v| v.parse().unwrap()))
+    }
+
+    /// Drives the interleaving that caused lost wake-ups: scheduler A reads
+    /// "nothing due" (None), then before A arms, a commit makes a wake-up due
+    /// and scheduler B runs. B must not be able to arm before A, so A's stale
+    /// None can never replace B's timer.
+    #[test]
+    fn stale_schedule_cannot_cancel_a_newer_timer() {
+        use std::sync::mpsc;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let authority = Arc::new(Authority::load(None).unwrap());
+        let (paused, read_done) = mpsc::channel();
+        let (resume, wait) = mpsc::channel::<()>();
+        let a = authority.clone();
+        let handle = runtime.handle().clone();
+        let first = std::thread::spawn(move || {
+            let _rt = handle.enter();
+            schedule_with(&a, recorded_delay, move || {
+                paused.send(()).unwrap();
+                wait.recv().unwrap();
+            })
+        });
+        // A has read the empty state (no wake-up) and holds the timer slot.
+        read_done.recv().unwrap();
+        authority
+            .transact(false, |tx| {
+                use pintle_core::Transaction;
+                tx.put("delay", "60000")
+            })
+            .unwrap();
+        let (b_done, b_finished) = mpsc::channel();
+        let b = authority.clone();
+        let handle = runtime.handle().clone();
+        let second = std::thread::spawn(move || {
+            let _rt = handle.enter();
+            let r = schedule_with(&b, recorded_delay, || {});
+            b_done.send(()).unwrap();
+            r
+        });
+        // B is blocked behind A for as long as A holds the slot.
+        assert!(
+            b_finished.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a second scheduler armed while the first was between read and arm"
+        );
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        let armed = authority.timer_slot().as_ref().map(store::Timer::delay);
+        assert_eq!(armed, Some(60_000), "the newest state's timer must win");
+        drop(runtime);
     }
 }

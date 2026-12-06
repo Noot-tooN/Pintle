@@ -30,12 +30,35 @@ impl Transaction for Tx<'_> {
     }
 }
 
+/// The authority's single pending timer and the delay it was armed with.
+pub struct Timer {
+    // Read by tests to check which schedule won.
+    #[cfg_attr(not(test), allow(dead_code))]
+    delay: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Timer {
+    pub fn new(delay: u64, task: tokio::task::JoinHandle<()>) -> Self {
+        Self { delay, task }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn delay(&self) -> u64 {
+        self.delay
+    }
+}
+/// Replace the timer in a locked slot, aborting the one it displaces.
+pub fn replace_timer(slot: &mut Option<Timer>, next: Option<Timer>) {
+    if let Some(old) = std::mem::replace(slot, next) {
+        old.task.abort();
+    }
+}
+
 pub struct Authority {
     records: Mutex<Records>,
     path: Option<PathBuf>,
     changed: watch::Sender<u64>,
     subscribers: AtomicUsize,
-    timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    timer: Mutex<Option<Timer>>,
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Committed records change only by whole-map assignment after persistence,
@@ -43,7 +66,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Authority {
-    fn load(path: Option<PathBuf>) -> Result<Self, String> {
+    pub(crate) fn load(path: Option<PathBuf>) -> Result<Self, String> {
         let records = match &path {
             Some(p) if p.exists() => {
                 let raw = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
@@ -117,11 +140,31 @@ impl Authority {
             authority: self.clone(),
         })
     }
-    /// Replace the pending timer. `None` cancels it.
-    pub fn set_timer(&self, task: Option<tokio::task::JoinHandle<()>>) {
-        if let Some(old) = std::mem::replace(&mut *lock(&self.timer), task) {
-            old.abort();
-        }
+    /// Lock the timer slot. Lock order: take this BEFORE the records lock
+    /// (`read`/`transact`), never while holding it.
+    pub fn timer_slot(&self) -> MutexGuard<'_, Option<Timer>> {
+        lock(&self.timer)
+    }
+}
+
+/// Take an exclusive advisory lock on a state directory for this process's
+/// lifetime. A second server on the same directory would be a second deciding
+/// authority for every resource in it, so it must refuse to start.
+pub fn lock_dir(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .map_err(|e| e.to_string())?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "state directory {} is locked by another pintle-server",
+            dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
     }
 }
 
@@ -245,6 +288,27 @@ mod tests {
             assert!(path.iter().all(|p| p.len() <= SEGMENT + 5));
             assert_eq!(decode(&path).as_deref(), Some(name.as_str()));
         }
+    }
+
+    #[test]
+    fn state_directory_lock_is_exclusive() {
+        let dir = std::env::temp_dir().join(format!(
+            "pintle-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = lock_dir(&dir).unwrap();
+        let second = lock_dir(&dir).unwrap_err();
+        assert!(
+            second.contains("locked by another pintle-server"),
+            "{second}"
+        );
+        drop(first);
+        drop(lock_dir(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -200,7 +200,7 @@ real code.
 
 Status, 2026-12-06: `crates/gateway` holds the platform-neutral request path and
 the full local suite passes on the Worker with it. `crates/server` serves locks
-and semaphores natively; `./bin/just test-native` runs 14 integration suites
+and semaphores natively; `./bin/just test-native` runs 16 integration suites
 against it. Singleflight, metrics and the instrumented fault suites are not yet
 native. See [ADR-025](adr/ADR-025-native-server-timers.md) for the alarm
 replacement and what remains untested.
