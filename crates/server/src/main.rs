@@ -1,5 +1,6 @@
-//! Native Pintle server: the public Connect protocol for locks and semaphores
-//! over the shared gateway, with one serialized authority per resource.
+//! Native Pintle server: the public Connect protocol for locks, semaphores and
+//! opt-in singleflight over the shared gateway, with one serialized authority
+//! per resource.
 //! Development and test backend; see ADR-025 for scope and limits.
 mod store;
 
@@ -11,6 +12,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use pintle_core::session::waiting;
 use pintle_gateway::lease as wire;
 use pintle_gateway::routing::{self, Service};
+use pintle_gateway::singleflight as flights;
 use pintle_gateway::transport::{self, BodyBuffer, Config, Headers};
 use pintle_gateway::{RpcError, RpcResult, check_deadline, expired, invalid, unavailable};
 use std::collections::HashMap;
@@ -134,8 +136,7 @@ async fn read_body(body: Incoming, headers: &HeaderMap) -> RpcResult<Vec<u8>> {
 
 async fn rpc(server: &Server, req: Request<Incoming>) -> RpcResult<Vec<u8>> {
     let path = req.uri().path().to_owned();
-    // Singleflight is not served natively yet.
-    let (service, method) = routing::route(&path, false)?;
+    let (service, method) = routing::route(&path, routing::singleflight_enabled(&server.config))?;
     let (parts, body) = req.into_parts();
     let headers = HttpHeaders(&parts.headers);
     transport::transport_headers(parts.method == Method::POST, &headers)?;
@@ -155,6 +156,9 @@ async fn rpc(server: &Server, req: Request<Incoming>) -> RpcResult<Vec<u8>> {
             &resource.key,
         )?;
         let authority = server.authorities.get(&name).map_err(|_| unavailable())?;
+        if service == Service::Singleflight {
+            return execute_flight(&authority, method, &bytes, &identity.subject, deadline);
+        }
         execute(
             &authority,
             service,
@@ -222,6 +226,34 @@ async fn execute(
         }
     }
     let encoded = wire::encode(reply, &input)?;
+    check_deadline(now_ms(), deadline)?;
+    Ok(encoded)
+}
+
+/// One singleflight transaction. Recovery windows are enforced on access, so
+/// singleflight needs no timer. As on the Worker, an authority that already has
+/// state but no flight record fails rather than reissuing generation one.
+fn execute_flight(
+    authority: &Arc<Authority>,
+    method: &str,
+    bytes: &[u8],
+    subject: &str,
+    deadline: u64,
+) -> RpcResult<Vec<u8>> {
+    let (_, action) = flights::decode(method, bytes)?;
+    let nonce = if flights::needs_nonce(&action) {
+        new_token().map_err(|_| unavailable())?
+    } else {
+        String::new()
+    };
+    check_deadline(now_ms(), deadline)?;
+    let reply = authority
+        .transact(false, |tx| {
+            let initialized = tx.has_records();
+            flights::transact(tx, initialized, now_ms(), subject, action, &nonce)
+        })
+        .map_err(|_| unavailable())?;
+    let encoded = flights::encode(method, reply.map_err(flights::rejection)?)?;
     check_deadline(now_ms(), deadline)?;
     Ok(encoded)
 }

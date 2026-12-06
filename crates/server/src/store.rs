@@ -25,6 +25,12 @@ pub struct Tx<'a> {
     base: &'a Records,
     writes: Records,
 }
+impl Tx<'_> {
+    /// Whether the authority has any state, committed or in this transaction.
+    pub fn has_records(&self) -> bool {
+        !self.base.is_empty() || !self.writes.is_empty()
+    }
+}
 impl Transaction for Tx<'_> {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         Ok(self.writes.get(key).or_else(|| self.base.get(key)).cloned())

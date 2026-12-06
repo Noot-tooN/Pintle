@@ -86,19 +86,29 @@ attempt after each notification, as on the Worker. At most 16 subscriptions
 per authority, matching the Worker's per-instance bound. Rechecks do not notify
 other waiters.
 
-**Not served natively yet:** singleflight (`unimplemented`), sanitized metrics,
-and the test-only scheduler used by the instrumented suites.
+**Singleflight.** With `PINTLE_SINGLEFLIGHT_ENABLED=true` the native server
+serves `SingleflightService` through `pintle_gateway::singleflight`, with the
+same authority naming (`singleflight-v1`). Each call is one transaction that
+persists the flight record, including on rejection. As on the Worker, an
+authority that already has state but no flight record fails with `unavailable`
+instead of reissuing generation one; natively "already has state" means the
+authority has any records. Recovery windows are enforced on access, so
+singleflight arms no timer. Without the flag the service is `unimplemented`.
+
+**Not served natively yet:** sanitized metrics and the test-only scheduler used
+by the instrumented suites.
 
 ## Evidence
 
-`./bin/just test-native` runs 16 integration suites against the native server
+`./bin/just test-native` runs 18 integration suites against the native server
 with the race detector: `TestProtocol`, `TestLeaseSDK`, `TestSessionSDK`,
 `TestP2SDK`, `TestDefaultBuildIgnoresTestController`,
 `TestSecurityP2PrincipalBoundaries`, `TestSecurityConfigurationBoundaries`,
 `TestP3StaticAuthAndTransport`, `TestP3StaticConfigurationFailsClosed`,
 `TestSDKWithLease`, `TestSDKExamples`, `TestHostedSuiteLocally`,
 `TestHostedLifecycleLocally`, `TestHostedCapacityLocally`,
-`TestNativeTimerOnlyProgress` and `TestNativeStateDirectoryLock`. They cover lost
+`TestNativeTimerOnlyProgress`, `TestNativeStateDirectoryLock`,
+`TestManagedCacheFill` and `TestSingleflightRecovery`. They cover lost
 replies with process restarts, FIFO handoff across a restart, waiter and
 session limits, and expiry handoff. Checks that read Wrangler's SQLite files or
 debug log are skipped on the native target and say so.

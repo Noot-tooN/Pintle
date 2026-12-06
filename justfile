@@ -97,7 +97,7 @@ test-runtime filter='.*':
     ./bin/go test -race -count=1 -timeout=10m -v ./tests/integration -run "$1"
 
 # Build the native server and run the portable integration suites against it.
-test-native filter='^(TestProtocol|TestLeaseSDK|TestSessionSDK|TestP2SDK|TestDefaultBuildIgnoresTestController|TestSecurity.*|TestP3StaticAuthAndTransport|TestP3StaticConfigurationFailsClosed|TestSDKWithLease|TestSDKExamples|TestHostedSuiteLocally|TestHostedLifecycleLocally|TestHostedCapacityLocally|TestNativeTimerOnlyProgress|TestNativeStateDirectoryLock)$':
+test-native filter='^(TestProtocol|TestLeaseSDK|TestSessionSDK|TestP2SDK|TestDefaultBuildIgnoresTestController|TestSecurity.*|TestP3StaticAuthAndTransport|TestP3StaticConfigurationFailsClosed|TestSDKWithLease|TestSDKExamples|TestHostedSuiteLocally|TestHostedLifecycleLocally|TestHostedCapacityLocally|TestNativeTimerOnlyProgress|TestNativeStateDirectoryLock|TestManagedCacheFill|TestSingleflightRecovery)$':
     ./bin/cargo build --locked -p pintle-server
     PINTLE_TEST_TARGET=native ./bin/go test -race -count=1 -timeout=10m -v ./tests/integration -run "$1"
 
