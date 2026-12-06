@@ -2,6 +2,7 @@
 //! opt-in singleflight over the shared gateway, with one serialized authority
 //! per resource.
 //! Development and test backend; see ADR-025 for scope and limits.
+mod metrics;
 mod store;
 
 use bytes::Bytes;
@@ -109,6 +110,8 @@ fn fire(authority: &Arc<Authority>) {
     let result = authority.transact(true, |tx| {
         waiting::drive_with_tokens(tx, now_ms(), &mut new_token)
     });
+    let status = if matches!(result, Ok(None)) { 200 } else { 500 };
+    authority_metric(authority, "alarm", status);
     let rescheduled = match result {
         Ok(None) => schedule(authority),
         Ok(Some(_)) | Err(_) => Err("timer transition failed".into()),
@@ -156,18 +159,21 @@ async fn rpc(server: &Server, req: Request<Incoming>) -> RpcResult<Vec<u8>> {
             &resource.key,
         )?;
         let authority = server.authorities.get(&name).map_err(|_| unavailable())?;
-        if service == Service::Singleflight {
-            return execute_flight(&authority, method, &bytes, &identity.subject, deadline);
-        }
-        execute(
-            &authority,
-            service,
-            method,
-            &bytes,
-            identity.subject,
-            deadline,
-        )
-        .await
+        let result = if service == Service::Singleflight {
+            execute_flight(&authority, method, &bytes, &identity.subject, deadline)
+        } else {
+            execute(
+                &authority,
+                service,
+                method,
+                &bytes,
+                identity.subject,
+                deadline,
+            )
+            .await
+        };
+        authority_metric(&authority, "fetch", status_of(&result));
+        result
     };
     match tokio::time::timeout(Duration::from_millis(duration), work).await {
         Ok(result) => result,
@@ -258,6 +264,17 @@ fn execute_flight(
     Ok(encoded)
 }
 
+/// Record one authority invocation for metrics.
+fn authority_metric(authority: &Authority, operation: &str, status: u16) {
+    if metrics::enabled() {
+        let instance = authority.instance(|| new_token().unwrap_or_default());
+        metrics::authority(instance, operation, status);
+    }
+}
+fn status_of<T>(result: &RpcResult<T>) -> u16 {
+    result.as_ref().map_or_else(RpcError::status, |_| 200)
+}
+
 fn response(status: u16, content_type: &'static str, body: Vec<u8>) -> Response<Full<Bytes>> {
     let mut r = Response::new(Full::new(Bytes::from(body)));
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -290,7 +307,11 @@ async fn handle(
     if !path.starts_with("/pintle.v1.") {
         return Ok(response(404, "text/plain", b"not found".to_vec()));
     }
-    Ok(match rpc(&server, req).await {
+    let operation = routing::operation_name(path);
+    let start = std::time::Instant::now();
+    let result = rpc(&server, req).await;
+    metrics::rpc(operation, status_of(&result), start);
+    Ok(match result {
         Ok(bytes) => response(200, "application/proto", bytes),
         Err(e) => error_response(e),
     })
@@ -304,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:8787".into());
     let dir = vars.get("PINTLE_STATE_DIR").map(std::path::PathBuf::from);
+    metrics::configure(vars.get("PINTLE_METRICS").is_some_and(|v| v == "true"));
     // Held for the process lifetime: one server per state directory.
     let _state_lock = dir.as_deref().map(store::lock_dir).transpose()?;
     let server = Arc::new(Server {

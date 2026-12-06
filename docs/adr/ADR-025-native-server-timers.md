@@ -95,8 +95,17 @@ instead of reissuing generation one; natively "already has state" means the
 authority has any records. Recovery windows are enforced on access, so
 singleflight arms no timer. Without the flag the service is `unimplemented`.
 
-**Not served natively yet:** sanitized metrics and the test-only scheduler used
-by the instrumented suites.
+**Metrics.** With `PINTLE_METRICS=true` the native server writes the Worker's
+two event shapes to standard error: `pintle.rpc` (operation, status, duration)
+for each public request, and `pintle.authority` (instance, operation, status)
+for each authority request (`fetch`) and timer run (`alarm`). Operation names
+come from a fixed list. The instance is a random marker per in-memory authority,
+made on first use, so a restart or a reload after eviction gets a new one, as a
+reconstructed Durable Object does. No identity, resource, request ID, capability
+or raw error is logged.
+
+**Not served natively yet:** the test-only scheduler used by the instrumented
+suites.
 
 ## Evidence
 
@@ -111,7 +120,9 @@ with the race detector: `TestProtocol`, `TestLeaseSDK`, `TestSessionSDK`,
 `TestManagedCacheFill` and `TestSingleflightRecovery`. They cover lost
 replies with process restarts, FIFO handoff across a restart, waiter and
 session limits, and expiry handoff. Checks that read Wrangler's SQLite files or
-debug log are skipped on the native target and say so.
+debug log are skipped on the native target and say so; the metric checks in
+`TestP3StaticAuthAndTransport` and `TestHostedLifecycleLocally` read the native
+server's output instead and pass.
 
 `TestNativeTimerOnlyProgress` queues a waiter behind a 3-second lease, lets
 its Acquire return Pending, then sends no further request. It observes the

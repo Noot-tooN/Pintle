@@ -5,6 +5,7 @@ package integration
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,16 @@ import (
 // instead of Wrangler. Select it with PINTLE_TEST_TARGET=native.
 func nativeTarget() bool {
 	return os.Getenv("PINTLE_TEST_TARGET") == "native"
+}
+
+// metricsLog is the file holding one runtime activation's metric events:
+// Wrangler's debug log, or the native server's own output.
+func metricsLog(state string, activation int) string {
+	name := fmt.Sprintf("wrangler-debug-%d.log", activation)
+	if nativeTarget() {
+		name = fmt.Sprintf("wrangler-%d.log", activation)
+	}
+	return filepath.Join(filepath.Dir(state), name)
 }
 
 // requireWrangler skips a check that depends on the Worker runtime itself,

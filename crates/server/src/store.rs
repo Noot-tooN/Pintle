@@ -10,7 +10,7 @@ use pintle_core::Transaction;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio::sync::watch;
 
 pub type Records = BTreeMap<String, String>;
@@ -71,6 +71,8 @@ pub struct Authority {
     changed: watch::Sender<u64>,
     subscribers: AtomicUsize,
     timer: Mutex<Option<Timer>>,
+    /// Random diagnostic marker for metrics, made on first use.
+    instance: OnceLock<String>,
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Committed records change only by whole-map assignment after persistence,
@@ -93,6 +95,7 @@ impl Authority {
             changed: watch::channel(0).0,
             subscribers: AtomicUsize::new(0),
             timer: Mutex::new(None),
+            instance: OnceLock::new(),
         })
     }
     /// Run one synchronous transition. It commits every write or none: writes
@@ -152,6 +155,11 @@ impl Authority {
             receiver: self.changed.subscribe(),
             authority: self.clone(),
         })
+    }
+    /// This in-memory authority's diagnostic marker. A reload after eviction or a
+    /// restart gets a new one, as a reconstructed Durable Object does.
+    pub fn instance(&self, make: impl FnOnce() -> String) -> &str {
+        self.instance.get_or_init(make)
     }
     /// Lock the timer slot. Lock order: take this BEFORE the records lock
     /// (`read`/`transact`), never while holding it.
