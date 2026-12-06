@@ -1,13 +1,12 @@
 # Pintle correctness
 
-**Status: P5 in progress. The numbered property list is the stable part.**
-Later P5 work turns this into the full report: prose per primitive, links that
-replace reading `GUARANTEES.md` and the `*-results.md` files, and P6 results as
-they arrive. Property IDs are permanent. The P6 model checker and the P8
-conformance suite cite them, so retire an ID rather than reuse it.
+This is the entry point for what Pintle guarantees, what it does not, and how
+each claim is known. A property is only as strong as the evidence listed for it.
+The phase-by-phase records it summarizes are listed under
+[evidence archive](#evidence-archive).
 
-This document says what Pintle guarantees, what it does not, and how each claim
-is known. A property is only as strong as the evidence listed for it.
+Property IDs are permanent. The P6 model checker and the P8 conformance suite
+cite them, so retire an ID rather than reuse it.
 
 ## Evidence labels
 
@@ -22,6 +21,116 @@ is known. A property is only as strong as the evidence listed for it.
 Every guarantee assumes one continuous authority history per resource: no
 snapshot restore, migration or manual edit of authority storage. See
 [recovery policy](recovery-policy.md).
+
+"Local" evidence comes from the Cloudflare Worker unless a row says otherwise.
+The native server ([ADR-025](adr/ADR-025-native-server-timers.md)) runs the same
+core and passes the protocol, lease, session, security and SDK suites listed
+there. It is a development and test backend, not a deployment target.
+
+## Summary by primitive
+
+### Locks
+
+**You can rely on:** at most one unexpired lease per lock (L1), fencing tokens
+that strictly increase across grants and never reset (F1, F2), and only the
+current holder renewing or releasing (L2). Every change commits completely or
+not at all (A1) and is durable before you are told it succeeded (A2).
+
+**You must:** send the fencing token with every protected write, and have the
+destination reject lower tokens atomically with the write (N1). Stop protected
+work when the SDK reports ownership as uncertain. Keep using the same prepared
+request when you retry.
+
+**What can still go wrong:** a paused worker can act after its lease expired,
+and only destination fencing stops it (N1). Effects outside Pintle are not
+exactly-once (N2). Durability across Cloudflare failover is untested (A3).
+
+### Retries and recovery
+
+**You can rely on:** retrying the same prepared attempt never creates a second
+grant (R1), and reusing it with different parameters is refused (R2). After a
+timeout or lost reply you can learn what happened by status or by resending, as
+long as the attempt is inside its recovery window (R3). An attempt you
+acknowledged never runs again (SE1). An acknowledgement cannot cover a wait that
+was still pending, and never releases a lock (SE2). The owner can always release,
+because capacity is reserved for it (SE3).
+
+**You must:** acknowledge only outcomes you have received and handled, keep
+prepared requests unchanged, and finish recovery before the session expires.
+
+**What can still go wrong:** "not found" from a status query does not prove the
+request will never commit (N3). Recovery history is bounded (N4).
+
+### Waiting
+
+**You can rely on:** a waiter is not missed because of a concurrent change (W1),
+waiters are served first in, first out, and `TryAcquire` cannot jump the queue
+(W2). Cancelling either stops the grant or returns the grant that already
+happened, never releasing it (W3). A wait survives your connection dropping (W4),
+and pending waits are eventually granted, cancelled or expired without further
+requests (W5).
+
+**You must:** if cancellation returns a grant, release it. Resume a dropped wait
+with the same attempt instead of starting a new one.
+
+**What can still go wrong:** W5 has no time bound. At most 16 waiters can queue
+per resource.
+
+### Semaphores
+
+**You can rely on:** at most `capacity` unexpired permits, one holder per slot
+(SM1), a capacity fixed by the first grant (SM2), and fencing tokens that are
+unique per resource and increase per slot (F3).
+
+**You must:** fence per slot at the destination. A newer token in one slot does
+not invalidate other slots. Use the same capacity everywhere.
+
+**What can still go wrong:** semaphores have no hosted (staging) evidence yet
+(SM3).
+
+### Singleflight (experimental)
+
+**You can rely on:** one producer per generation (SF1), a first outcome that
+cannot be replaced (SF2), and a stalled producer that cannot complete a later
+generation (SF3).
+
+**You must:** include every input that changes the answer in the key, publish to
+your cache before reporting completion, and recheck the cache after an expiry.
+Use create-if-absent or generation checks so a late producer cannot overwrite
+newer data.
+
+**What can still go wrong:** a producer that pauses past its 30-second deadline
+can still be computing when the next generation starts. Results above 4,096 bytes
+are not shared inline.
+
+### Clock and isolation
+
+**You can rely on:** time going backwards fails closed and never revives an
+expired lease (C1). Tenants and namespaces never share state (T1), credentials
+reach only their own namespaces and subjects (T2), and bad authentication
+configuration fails closed (T3). Every limit fails with an explicit code (B1).
+
+**What can still go wrong:** Pintle claims no bound on clock accuracy (C2). The
+single-authority guarantee rests on Cloudflare's Durable Object behavior (B2),
+and on the native server's state-directory lock.
+
+## Evidence archive
+
+These records hold the detailed commands, measurements and history behind the
+properties. They are kept for traceability; this document is the summary.
+
+| Record | Covers |
+| --- | --- |
+| [GUARANTEES.md](GUARANTEES.md) | Original invariant list (I1–I10) and phase-by-phase evidence |
+| [TEST_PLAN.md](TEST_PLAN.md) | Evidence requirements and the downstream PostgreSQL fencing test |
+| [spike-results.md](spike-results.md), [p0b-results.md](p0b-results.md) | Atomic SQLite transactions, exact counters, Connect on Workers |
+| [p1-results.md](p1-results.md), [p11-results.md](p11-results.md), [p2-results.md](p2-results.md) | Leases, recovery sessions, server-owned waiting |
+| [hardening-results.md](hardening-results.md), [test-consolidation-results.md](test-consolidation-results.md), [upstream-test-review.md](upstream-test-review.md) | Controlled interleavings, fault injection, test consolidation |
+| [p3-results.md](p3-results.md), [with-lease-results.md](with-lease-results.md), [sdk-review-results.md](sdk-review-results.md) | Hardening, managed leases, SDK review |
+| [p4-semaphore-results.md](p4-semaphore-results.md), [singleflight-staging-results.md](singleflight-staging-results.md) | Semaphores and singleflight |
+| [staging-results.md](staging-results.md), [staging-lifecycle-results.md](staging-lifecycle-results.md), [staging-capacity-results.md](staging-capacity-results.md), [staging-preparation-results.md](staging-preparation-results.md) | Cloudflare staging evidence |
+| [security-review.md](security-review.md), [security-pass-results.md](security-pass-results.md) | Local security reviews |
+| [adapter-refactor-results.md](adapter-refactor-results.md), [just-migration-results.md](just-migration-results.md), [local-test-permissions.md](local-test-permissions.md) | Tooling and refactoring records |
 
 ## Locks
 

@@ -1,5 +1,9 @@
 # Correctness & Guarantees — Local Evidence and Production Targets
 
+> **Archive.** [CORRECTNESS.md](CORRECTNESS.md) is now the entry point: numbered
+> properties, evidence labels, non-guarantees and limits. This file keeps the
+> original invariant list and phase-by-phase evidence for traceability.
+
 **Status: draft/specification, NOT proof of an implementation.** Nothing in this repository yet establishes production guarantees. An AI agent must never turn the items below into marketing claims just because a test fixture passed.
 
 ## Local implementation evidence
