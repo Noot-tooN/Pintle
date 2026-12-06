@@ -1,6 +1,11 @@
 //! One serialized authority per resource over an in-memory record map, with
 //! optional file persistence. Development and test backend only: no
 //! replication, and durability is a single local file per resource.
+//!
+//! File I/O runs inside `tokio::task::block_in_place`, so a slow disk never
+//! stalls other tasks on the same worker thread. The authority's records lock
+//! stays held across the write, which keeps commits serialized per resource and
+//! ordered before they become visible.
 use pintle_core::Transaction;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -55,7 +60,8 @@ pub fn replace_timer(slot: &mut Option<Timer>, next: Option<Timer>) {
 
 pub struct Authority {
     records: Mutex<Records>,
-    path: Option<PathBuf>,
+    /// State directory and this authority's file inside it; `None` in memory mode.
+    path: Option<(PathBuf, PathBuf)>,
     changed: watch::Sender<u64>,
     subscribers: AtomicUsize,
     timer: Mutex<Option<Timer>>,
@@ -66,13 +72,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Authority {
-    pub(crate) fn load(path: Option<PathBuf>) -> Result<Self, String> {
+    pub(crate) fn load(path: Option<(PathBuf, PathBuf)>) -> Result<Self, String> {
         let records = match &path {
-            Some(p) if p.exists() => {
-                let raw = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-                serde_json::from_str(&raw).map_err(|e| e.to_string())?
-            }
-            _ => Records::new(),
+            Some((_, p)) => tokio::task::block_in_place(|| match std::fs::read_to_string(p) {
+                Ok(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Records::new()),
+                Err(e) => Err(e.to_string()),
+            })?,
+            None => Records::new(),
         };
         Ok(Self {
             records: Mutex::new(records),
@@ -100,8 +107,8 @@ impl Authority {
         if !writes.is_empty() {
             let mut next = records.clone();
             next.extend(writes);
-            if let Some(path) = &self.path {
-                persist(path, &next)?;
+            if let Some((root, path)) = &self.path {
+                tokio::task::block_in_place(|| persist(root, path, &next))?;
             }
             *records = next;
         }
@@ -186,9 +193,14 @@ impl Drop for Subscription {
     }
 }
 
-fn persist(path: &Path, records: &Records) -> Result<(), String> {
+/// Durably replace `path` with `records`: write a temporary file, sync it,
+/// rename it over the old file, then sync the directory so the rename itself
+/// survives a crash. Directories created for a new authority are synced up to
+/// the state root, so their entries survive too.
+fn persist(root: &Path, path: &Path, records: &Records) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("invalid state path")?;
+    let created = !parent.exists();
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -199,7 +211,21 @@ fn persist(path: &Path, records: &Records) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    sync_dir(parent)?;
+    if created {
+        let mut dir = parent;
+        while dir != root {
+            dir = dir.parent().ok_or("state path outside root")?;
+            sync_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 /// Authority names map to files by hex encoding, split into path segments.
@@ -244,10 +270,31 @@ impl Authorities {
         if let Some(a) = map.get(name) {
             return Ok(a.clone());
         }
-        let path = self.dir.as_ref().map(|d| d.join(encode(name)));
+        let path = self.dir.as_ref().map(|d| (d.clone(), d.join(encode(name))));
         let authority = Arc::new(Authority::load(path)?);
         map.insert(name.into(), authority.clone());
         Ok(authority)
+    }
+    /// Drop idle authorities from memory; they reload from disk on next use.
+    ///
+    /// An authority is idle when the map holds the only reference. Requests,
+    /// pending timer tasks and wait subscriptions each hold their own `Arc`, so
+    /// none of them can be in progress. New references are only taken from the
+    /// map under its lock, which this holds, so none can appear while it checks.
+    /// Every commit is on disk before it becomes visible, so nothing is lost.
+    /// Memory mode never evicts: its state exists nowhere else.
+    pub fn evict_idle(&self) -> usize {
+        if self.dir.is_none() {
+            return 0;
+        }
+        let mut map = lock(&self.map);
+        let before = map.len();
+        map.retain(|_, a| Arc::strong_count(a) > 1);
+        before - map.len()
+    }
+    #[cfg(test)]
+    fn resident(&self) -> usize {
+        lock(&self.map).len()
     }
     /// Names of every persisted authority, so timers resume after a restart.
     pub fn persisted(&self) -> Result<Vec<String>, String> {
@@ -309,6 +356,62 @@ mod tests {
         drop(first);
         drop(lock_dir(&dir).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pintle-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn idle_authorities_are_evicted_and_reloaded() {
+        let dir = temp_dir("evict");
+        let authorities = Authorities::new(Some(dir.clone()));
+        // A long name spans several directory segments, all created on demand.
+        let name = format!(r#"["t","n","mutex-v1","{}"]"#, "k".repeat(200));
+        let a = authorities.get(&name).unwrap();
+        a.transact(false, |tx| tx.put("fence", "7")).unwrap();
+        let held = authorities.get(&name).unwrap();
+        drop(a);
+        assert_eq!(
+            authorities.evict_idle(),
+            0,
+            "a held authority stays resident"
+        );
+        drop(held);
+        assert_eq!(authorities.evict_idle(), 1);
+        assert_eq!(authorities.resident(), 0);
+        let reloaded = authorities.get(&name).unwrap();
+        reloaded
+            .read(|tx| {
+                assert_eq!(tx.get("fence")?.as_deref(), Some("7"));
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_only_authorities_are_never_evicted() {
+        let authorities = Authorities::new(None);
+        let a = authorities.get("resource").unwrap();
+        a.transact(false, |tx| tx.put("fence", "1")).unwrap();
+        drop(a);
+        assert_eq!(authorities.evict_idle(), 0);
+        authorities
+            .get("resource")
+            .unwrap()
+            .read(|tx| {
+                assert_eq!(tx.get("fence")?.as_deref(), Some("1"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

@@ -21,6 +21,8 @@ use store::{Authorities, Authority};
 
 /// Retry delay after a failed timer-driven transition.
 const TIMER_RETRY_MS: u64 = 1_000;
+/// How often idle authorities are dropped from memory (persistent mode only).
+const EVICT_INTERVAL: Duration = Duration::from_secs(60);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -282,6 +284,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let authority = server.authorities.get(&name)?;
         schedule(&authority)?;
     }
+    let sweeper = server.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(EVICT_INTERVAL);
+        loop {
+            interval.tick().await;
+            sweeper.authorities.evict_idle();
+        }
+    });
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     eprintln!("pintle-server listening on {}", listener.local_addr()?);
     loop {

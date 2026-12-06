@@ -21,10 +21,28 @@ buffer is dropped, so nothing changes. Otherwise the new record map is
 persisted, then becomes visible, then the reply is sent.
 
 **Durability.** With `PINTLE_STATE_DIR` set, each authority's records are one
-JSON file, written to a temporary file, synced, then renamed into place before
-the reply. Without it, state is memory-only. File names are the hex-encoded
+JSON file, written to a temporary file, synced, renamed into place, and then the
+containing directory is synced so the rename itself survives a crash. When a
+write creates directories for a new authority, every directory from the file's
+parent up to the state root is synced too. All of this happens before the reply.
+Without `PINTLE_STATE_DIR`, state is memory-only. File names are the hex-encoded
 authority name split into path segments, an injective mapping, so distinct
 resources never share a file.
+
+File reads and writes run inside `tokio::task::block_in_place`, which moves the
+worker's other tasks to another thread while the disk is busy. The authority's
+records lock stays held across the write, so commits stay serialized per
+resource and still become visible only after they are on disk.
+
+**Eviction.** Every 60 seconds, in persistent mode, the server drops authorities
+whose only reference is its own map. Requests, pending timer tasks and wait
+subscriptions each hold a reference, so an evicted authority has none of them in
+progress, and new references are only taken from the map under the lock the
+sweep holds. Every commit is on disk before it is visible, so the next request
+reloads the same state. Memory mode never evicts, because its state exists
+nowhere else. A resource with live recovery sessions keeps a timer for session
+expiry, so it stays resident until its sessions expire (5 to 10 minutes after
+last use).
 
 **Timers instead of alarms.** After every committed request transition and
 after every timer transition, the server computes the next wake-up with the
@@ -105,15 +123,15 @@ read-then-release code it fails.
 
 - **No fault injection.** The instrumented suites need the Worker's test
   scheduler. Rollback on the native server is covered only by unit tests.
-- **Blocking file I/O on async workers.** Persistence writes and syncs a file
-  while holding the authority's records lock, directly on a Tokio worker
-  thread. A slow disk stalls that worker and every request for the same
-  resource. Acceptable for a development server; a production backend should
-  move storage I/O off the async workers.
+- **A slow disk still serializes one resource.** File I/O no longer blocks other
+  tasks on a worker thread, but each resource's commits wait for its own disk
+  write, by design.
 - **Advisory directory lock only.** See above.
-- **Unbounded authority cache.** Authorities stay in memory once loaded.
-- **Durability is one local file.** No replication. The rename is not followed
-  by a directory sync.
+- **Eviction is only unit-tested.** `idle_authorities_are_evicted_and_reloaded`
+  and `memory_only_authorities_are_never_evicted` cover eviction, a held
+  authority staying resident, and reload from disk. No integration test waits
+  out session expiry to watch a live server evict.
+- **Durability is one local file.** No replication.
 
 This is a development and test backend. It does not change any production
 claim in `CORRECTNESS.md`.
