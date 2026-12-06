@@ -64,7 +64,7 @@ check-proto:
 # Check Rust formatting and portable core/auth lints (no Wasm runtime required).
 check-core:
     ./bin/cargo fmt --all -- --check
-    ./bin/cargo clippy --locked -p pintle-core -p pintle-auth --all-targets -- -D warnings
+    ./bin/cargo clippy --locked -p pintle-core -p pintle-auth -p pintle-gateway --all-targets -- -D warnings
 
 # Check all formatting, schema/codegen, Rust lints and Go vet, including test hooks.
 check: check-proto check-core staging-check
@@ -77,7 +77,7 @@ check: check-proto check-core staging-check
 
 # Run native Rust core/auth tests; optionally select a test-name substring.
 test-core filter='':
-    ./bin/cargo test --locked -p pintle-core -p pintle-auth "$1" -- --nocapture
+    ./bin/cargo test --locked -p pintle-core -p pintle-auth -p pintle-gateway "$1" -- --nocapture
 
 # Run Go SDK and hosted-runner guard tests with the race detector; optional regexp.
 test-sdk filter='.*':

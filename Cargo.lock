@@ -487,11 +487,9 @@ dependencies = [
  "js-sys",
  "pintle-auth",
  "pintle-core",
- "pintle-protocol",
- "prost",
+ "pintle-gateway",
  "serde",
  "serde_json",
- "subtle",
  "wasm-bindgen",
  "worker",
 ]
@@ -503,6 +501,18 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+]
+
+[[package]]
+name = "pintle-gateway"
+version = "0.0.0"
+dependencies = [
+ "pintle-auth",
+ "pintle-core",
+ "pintle-protocol",
+ "prost",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
