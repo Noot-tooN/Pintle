@@ -141,7 +141,7 @@ forever. See [ADR-009](adr/ADR-009-bounded-recovery-sessions.md).
 ## Runbook: failed upgrade or proposed rollback
 
 1. Pause new work where necessary; preserve the binding/class, namespace, routing,
-   state and configuration. Do not run an earlier P0/P1/P1.1 development mode over P2 data.
+   state and configuration. Earlier P0/P1/P1.1 development modes no longer exist ([ADR-023](adr/ADR-023-retire-phase-modes.md)).
 2. Identify whether new code wrote data older code cannot interpret, or whether
    configuration/auth rules differ. Build and test against representative copied
    data in an isolated local fixture; never point test tooling at live storage.

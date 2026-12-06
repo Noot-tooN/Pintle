@@ -65,7 +65,7 @@ func TestP2ProcessHelper(t *testing.T) {
 	}
 }
 func TestP2TwoProcesses(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	type child struct {
 		cmd   *exec.Cmd

@@ -32,11 +32,8 @@ type sessionHarness struct {
 }
 
 func newSessionHarness(t *testing.T, vars ...string) *sessionHarness {
-	return configuredSessionHarness(t, "P11_ENABLED:true", vars...)
-}
-func configuredSessionHarness(t *testing.T, mode string, vars ...string) *sessionHarness {
 	c := newController(t)
-	root, state, config, a, b, r := leaseSetup(t, mode, append([]string{"PINTLE_TEST_SCHEDULER:" + c.server.URL}, vars...)...)
+	root, state, config, a, b, r := leaseSetup(t, append([]string{"PINTLE_TEST_SCHEDULER:" + c.server.URL}, vars...)...)
 	t.Cleanup(func() {
 		c.mu.Lock()
 		events := append([]string(nil), c.events...)
@@ -105,7 +102,7 @@ func grantSession(t *testing.T, p *sessionPending) *pintle.GrantResult {
 	}
 	return p.result.(*pintle.GrantResult)
 }
-func TestP11Deterministic(t *testing.T) {
+func TestSessionDeterministic(t *testing.T) {
 	h := newSessionHarness(t)
 	t.Run("session_expiry_boundaries", func(t *testing.T) {
 		for _, now := range []uint64{300999, 301000, 301001} {
@@ -160,13 +157,14 @@ func TestP11Deterministic(t *testing.T) {
 	})
 	t.Run("every_write_rollback", func(t *testing.T) {
 		for _, method := range []string{"acquire", "renew", "release"} {
-			writes := 6
-			if method != "acquire" {
-				writes = 5
-			}
 			for _, kind := range []string{"sql", "error"} {
-				for n := 1; n <= writes; n++ {
-					t.Run(fmt.Sprintf("%s-%s-%d", method, kind, n), func(t *testing.T) {
+				t.Run(method+"-"+kind, func(t *testing.T) {
+					// Inject a fault after each write position in turn until one
+					// lies beyond the transition's last write and it commits.
+					for n := 1; ; n++ {
+						if n > 32 {
+							t.Fatal("transition never committed")
+						}
 						s := h.open(t, fmt.Sprintf("fault-%s-%s-%d", method, kind, n))
 						req, _ := s.NewAcquire("worker", time.Second)
 						operation := acquireSession(req)
@@ -183,8 +181,16 @@ func TestP11Deterministic(t *testing.T) {
 						}
 						before := localRecords(t, h.root, h.state)
 						p := h.queue(t, 1001, operation)
+						release(p.after, directive{Now: 1001})
 						release(p.before, directive{Now: 1001, Fault: object{"kind": kind, "after_write": n}})
 						h.wait(t, p)
+						if p.err == nil {
+							if n < 4 {
+								t.Fatalf("expected a multi-record transition, committed after %d writes", n-1)
+							}
+							t.Logf("all %d write positions rolled back", n-1)
+							return
+						}
 						expectCode(t, p.err, connect.CodeUnavailable)
 						assertSame(t, localRecords(t, h.root, h.state), before)
 						p = h.do(t, 1002, operation)
@@ -198,8 +204,8 @@ func TestP11Deterministic(t *testing.T) {
 							assertSame(t, g.Replayed, false)
 							assertSame(t, g.Receipt.FencingToken, "1")
 						}
-					})
-				}
+					}
+				})
 			}
 		}
 	})
@@ -220,7 +226,7 @@ func TestP11Deterministic(t *testing.T) {
 				release(p.before, directive{Now: 1001})
 				release(p.after, directive{Now: 1001})
 				h.activation++
-				h.r = start(h.t, h.root, h.state, h.config, h.activation, "P11_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
+				h.r = start(h.t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
 				g := grantSession(t, h.do(t, 1002, acquireSession(req)))
 				assertSame(t, g.Replayed, committed)
 			})
@@ -231,7 +237,7 @@ func TestP11Deterministic(t *testing.T) {
 
 // Real workerd invokes DurableObject.alarm. Only its clock and admission are
 // controlled; this never calls cleanup through a fake public HTTP endpoint.
-func TestP11DeterministicAlarm(t *testing.T) {
+func TestSessionDeterministicAlarm(t *testing.T) {
 	for _, mode := range []string{"normal", "rollback", "restart"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newSessionHarness(t, "PINTLE_TEST_REAL_ALARM:true")
@@ -252,7 +258,7 @@ func TestP11DeterministicAlarm(t *testing.T) {
 					h.r.stop()
 					release(startGate, directive{Now: 301000})
 					h.activation++
-					h.r = start(h.t, h.root, h.state, h.config, h.activation, "P11_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
+					h.r = start(h.t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
 				}
 				arrived(t, again)
 				intact := sessionStats(t, h.root, h.state)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -90,9 +91,10 @@ func NewRequestID() (string, error) {
 	return hex.EncodeToString(b[:]), err
 }
 
-// NewAcquire prepares a low-level request without a recovery session. For the
-// current service use Session.NewAcquire instead; a session attempt is required.
-func NewAcquire(resource Resource, holder string, ttl time.Duration) (AcquireRequest, error) {
+// errAttemptRequired rejects requests that were not prepared by a Session.
+var errAttemptRequired = errors.New("session attempt required: prepare requests with a Session")
+
+func newAcquire(resource Resource, holder string, ttl time.Duration) (AcquireRequest, error) {
 	if !validResource(resource) || !identifier(holder, 64) {
 		return AcquireRequest{}, fmt.Errorf("invalid resource or holder")
 	}
@@ -100,9 +102,7 @@ func NewAcquire(resource Resource, holder string, ttl time.Duration) (AcquireReq
 	return AcquireRequest{Resource: resource, RequestID: id, HolderRef: holder, TTL: ttl}, err
 }
 
-// NewRenew prepares a low-level request without a recovery session. Use
-// Session.NewRenew for the current service.
-func NewRenew(lease Lease, ttl time.Duration) (RenewRequest, error) {
+func newRenew(lease Lease, ttl time.Duration) (RenewRequest, error) {
 	if err := validateRenewalFence(lease); err != nil {
 		return RenewRequest{}, err
 	}
@@ -113,9 +113,7 @@ func NewRenew(lease Lease, ttl time.Duration) (RenewRequest, error) {
 	return RenewRequest{Lease: lease, RequestID: id, TTL: ttl}, err
 }
 
-// NewRelease prepares a low-level request without a recovery session. Use
-// Session.NewRelease for the current service.
-func NewRelease(lease Lease) (ReleaseRequest, error) {
+func newRelease(lease Lease) (ReleaseRequest, error) {
 	if err := validateOwnership(lease); err != nil {
 		return ReleaseRequest{}, err
 	}
@@ -257,6 +255,9 @@ func acquired(r *v1.TryAcquireResponse) (*GrantResult, error) {
 	return grant(r.GetAcquired(), r.Replayed, r.Observation)
 }
 func (c *Client) TryAcquire(ctx context.Context, r AcquireRequest) (*GrantResult, error) {
+	if r.Attempt == nil {
+		return nil, errAttemptRequired
+	}
 	if r.Capacity != c.capacity {
 		return nil, fmt.Errorf("acquisition capacity does not match client")
 	}
@@ -275,6 +276,9 @@ func (c *Client) TryAcquire(ctx context.Context, r AcquireRequest) (*GrantResult
 	return g, err
 }
 func (c *Client) Renew(ctx context.Context, r RenewRequest) (*GrantResult, error) {
+	if r.Attempt == nil {
+		return nil, errAttemptRequired
+	}
 	if err := c.checkRenewal(r.Lease); err != nil {
 		return nil, err
 	}
@@ -293,6 +297,9 @@ func (c *Client) Renew(ctx context.Context, r RenewRequest) (*GrantResult, error
 	return g, err
 }
 func (c *Client) Release(ctx context.Context, r ReleaseRequest) (*ReleaseResult, error) {
+	if r.Attempt == nil {
+		return nil, errAttemptRequired
+	}
 	if err := c.checkLease(r.Lease); err != nil {
 		return nil, err
 	}
@@ -306,13 +313,13 @@ func (c *Client) Release(ctx context.Context, r ReleaseRequest) (*ReleaseResult,
 	return &ReleaseResult{Revision: res.Msg.Revision, Replayed: res.Msg.Replayed}, nil
 }
 
-// GetRequestStatus observes committed state. NotFound does not cancel an in-flight
-// request. Continue reconciliation with its SAME ID; never create a replacement ID.
-func (c *Client) GetRequestStatus(ctx context.Context, r Resource, id string) (*Status, error) {
-	return c.GetAttemptStatus(ctx, r, id, nil)
-}
-
+// GetAttemptStatus observes committed state for a prepared request. NotFound does
+// not cancel an in-flight request. Continue reconciliation with its SAME ID and
+// Attempt; never create a replacement ID.
 func (c *Client) GetAttemptStatus(ctx context.Context, r Resource, id string, attempt *Attempt) (*Status, error) {
+	if attempt == nil {
+		return nil, errAttemptRequired
+	}
 	res, err := c.rpc.GetRequestStatus(ctx, authorize(c, &v1.GetRequestStatusRequest{Resource: resource(r), RequestId: id, Attempt: wireAttempt(attempt)}))
 	if err != nil {
 		return nil, err

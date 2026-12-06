@@ -118,7 +118,7 @@ func (s *Session) NewAcquire(holder string, duration time.Duration) (AcquireRequ
 	if _, err := ttl(duration); err != nil {
 		return AcquireRequest{}, err
 	}
-	r, err := NewAcquire(s.resource, holder, duration)
+	r, err := newAcquire(s.resource, holder, duration)
 	if err != nil {
 		return r, err
 	}
@@ -133,7 +133,7 @@ func (s *Session) NewRenew(l Lease, duration time.Duration) (RenewRequest, error
 	if _, err := ttl(duration); err != nil {
 		return RenewRequest{}, err
 	}
-	r, err := NewRenew(l, duration)
+	r, err := newRenew(l, duration)
 	if err != nil {
 		return r, err
 	}
@@ -144,7 +144,7 @@ func (s *Session) NewRelease(l Lease) (ReleaseRequest, error) {
 	if l.Resource != s.resource || l.Capacity != s.client.capacity {
 		return ReleaseRequest{}, fmt.Errorf("lease belongs to another resource")
 	}
-	r, err := NewRelease(l)
+	r, err := newRelease(l)
 	if err != nil {
 		return r, err
 	}

@@ -31,6 +31,44 @@ import (
 func rpcRequest(key, id, holder string) *v1.TryAcquireRequest {
 	return &v1.TryAcquireRequest{Resource: &v1.ResourceId{Namespace: "test", Key: key}, RequestId: id, HolderRef: holder, LeaseTtlMs: 60000}
 }
+
+// openRPCSession opens a recovery session with the generated client.
+func openRPCSession(t *testing.T, base, token string, resource *v1.ResourceId, headers map[string]string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := connect.NewRequest(&v1.OpenSessionRequest{Resource: resource})
+	req.Header().Set("Authorization", "Bearer "+token)
+	for k, v := range headers {
+		req.Header().Set(k, v)
+	}
+	res, err := pintlev1connect.NewLockServiceClient(client, base).OpenSession(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	return res.Msg.Session.SessionId, nil
+}
+func rpcAttempt(session string, sequence int) *v1.RequestAttempt {
+	return &v1.RequestAttempt{SessionId: session, Sequence: fmt.Sprint(sequence), AcknowledgedThrough: "0"}
+}
+
+// attach gives msg the first attempt of a fresh session. A resource the server
+// rejects before sessions exist gets a well-formed placeholder attempt, so the
+// test still exercises the gateway's own resource and namespace validation.
+func attach(t *testing.T, base, token string, msg *v1.TryAcquireRequest) *v1.TryAcquireRequest {
+	t.Helper()
+	session, err := openRPCSession(t, base, token, msg.Resource, nil)
+	switch connect.CodeOf(err) {
+	case connect.CodeInvalidArgument, connect.CodePermissionDenied:
+		session = "1"
+	default:
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	msg.Attempt = rpcAttempt(session, 1)
+	return msg
+}
 func rpc(t *testing.T, c pintlev1connect.LockServiceClient, token string, msg *v1.TryAcquireRequest) (*connect.Response[v1.TryAcquireResponse], error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -131,7 +169,7 @@ func TestProtocol(t *testing.T) {
 	t.Logf("runtime logs and SQLite state: %s", run)
 	config := protocolConfig(t, root, run)
 	state := filepath.Join(run, "state")
-	r := start(runtimeOwner, root, state, config, 0, "P1_ENABLED:true")
+	r := start(runtimeOwner, root, state, config, 0)
 	c := pintlev1connect.NewLockServiceClient(client, r.base)
 	_, err = rpc(t, c, "missing", rpcRequest("missing-config", "a", "alice"))
 	expectCode(t, err, connect.CodeUnavailable)
@@ -152,11 +190,11 @@ func TestProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(vars) })
-	r = start(runtimeOwner, root, state, config, 2, "P1_ENABLED:true")
+	r = start(runtimeOwner, root, state, config, 2)
 	c = pintlev1connect.NewLockServiceClient(client, r.base)
 	const path = pintlev1connect.LockServiceTryAcquireProcedure
 	t.Run("generated_protobuf_roundtrip_replay_and_contention", func(t *testing.T) {
-		msg := rpcRequest("rpc-roundtrip", "id-1", "worker-1")
+		msg := attach(t, r.base, a, rpcRequest("rpc-roundtrip", "id-1", "worker-1"))
 		res, err := rpc(t, c, a, msg)
 		first := receipt(t, res, err)
 		assertSame(t, first.RequestId, "id-1")
@@ -174,13 +212,15 @@ func TestProtocol(t *testing.T) {
 		if !proto.Equal(first, again) || !res.Msg.Replayed {
 			t.Fatal("unstable replay")
 		}
-		res, err = rpc(t, c, a, rpcRequest("rpc-roundtrip", "id-2", "worker-2"))
+		res, err = rpc(t, c, a, attach(t, r.base, a, rpcRequest("rpc-roundtrip", "id-2", "worker-2")))
 		if err != nil || res.Msg.GetContended() == nil {
 			t.Fatalf("expected contended: %v %v", res, err)
 		}
-		_, err = rpc(t, c, a, rpcRequest("rpc-roundtrip", "id-1", "changed"))
+		changed := proto.Clone(msg).(*v1.TryAcquireRequest)
+		changed.HolderRef = "changed"
+		_, err = rpc(t, c, a, changed)
 		expectCode(t, err, connect.CodeAlreadyExists)
-		unknown := rpcRequest("rpc-unknown-field", "id", "worker")
+		unknown := attach(t, r.base, a, rpcRequest("rpc-unknown-field", "id", "worker"))
 		unknown.ProtoReflect().SetUnknown(protowire.AppendString(protowire.AppendTag(nil, 100, protowire.BytesType), "future field"))
 		res, err = rpc(t, c, a, unknown)
 		receipt(t, res, err)
@@ -190,20 +230,23 @@ func TestProtocol(t *testing.T) {
 		expectCode(t, err, connect.CodeUnauthenticated)
 		msg := rpcRequest("rpc-auth", "id", "worker")
 		msg.Resource.Namespace = "private"
-		_, err = rpc(t, c, a, msg)
+		_, err = rpc(t, c, a, attach(t, r.base, a, msg))
 		expectCode(t, err, connect.CodePermissionDenied)
+		shared := map[string]*v1.TryAcquireRequest{}
 		for _, credential := range []string{a, b} {
-			res, err := rpc(t, c, credential, rpcRequest("rpc-shared", "id", "worker"))
+			shared[credential] = attach(t, r.base, credential, rpcRequest("rpc-shared", "id", "worker"))
+			res, err := rpc(t, c, credential, shared[credential])
 			g := receipt(t, res, err)
 			assertSame(t, g.FencingToken, "1")
 			assertSame(t, res.Msg.Replayed, false)
 		}
-		_, err = rpc(t, c, other, rpcRequest("rpc-shared", "id", "worker"))
+		// The session belongs to alice; bob cannot replay or observe it.
+		_, err = rpc(t, c, other, shared[a])
 		expectCode(t, err, connect.CodePermissionDenied)
-		res, err := rpc(t, c, rotated, rpcRequest("rpc-shared", "id", "worker"))
+		res, err := rpc(t, c, rotated, shared[a])
 		receipt(t, res, err)
 		assertSame(t, res.Msg.Replayed, true)
-		req := connect.NewRequest(rpcRequest("rpc-shared", "id", "worker"))
+		req := connect.NewRequest(shared[a])
 		req.Header().Set("Authorization", "Bearer "+a)
 		req.Header().Set("X-Pintle-Subject", "mallory")
 		req.Header().Set("X-Pintle-Tenant", "tenant-b")
@@ -218,6 +261,7 @@ func TestProtocol(t *testing.T) {
 		for _, scope := range [][2]string{{"a:b", "c"}, {"a", "b:c"}, {"test", "x'); DROP TABLE records; --"}} {
 			msg := rpcRequest(scope[1], "tuple", "worker")
 			msg.Resource.Namespace = scope[0]
+			msg = attach(t, r.base, a, msg)
 			res, err := rpc(t, c, a, msg)
 			assertSame(t, receipt(t, res, err).FencingToken, "1")
 			assertSame(t, res.Msg.Replayed, false)
@@ -228,19 +272,26 @@ func TestProtocol(t *testing.T) {
 	})
 	t.Run("generated_client_validation_and_codec_errors", func(t *testing.T) {
 		cases := []*v1.TryAcquireRequest{{}, rpcRequest("", "id", "w"), rpcRequest("key", "", "w"), rpcRequest("key", "id", ""), rpcRequest(strings.Repeat("é", 65), "id", "w"), rpcRequest("key", strings.Repeat("a", 129), "w")}
-		for _, msg := range cases {
+		for i, msg := range cases {
+			if i > 0 {
+				msg = attach(t, r.base, a, msg)
+			}
 			_, err := rpc(t, c, a, msg)
 			expectCode(t, err, connect.CodeInvalidArgument)
 		}
+		// A well-formed request without a session attempt is invalid, not unavailable.
+		_, err := rpc(t, c, a, rpcRequest("no-attempt", "id", "w"))
+		expectCode(t, err, connect.CodeInvalidArgument)
 		jsonClient := pintlev1connect.NewLockServiceClient(client, r.base, connect.WithProtoJSON())
-		_, err := rpc(t, jsonClient, a, rpcRequest("rpc-json", "id", "w"))
+		_, err = rpc(t, jsonClient, a, rpcRequest("rpc-json", "id", "w"))
 		expectCode(t, err, connect.CodeUnimplemented)
 		compressed := pintlev1connect.NewLockServiceClient(client, r.base, connect.WithSendGzip(), connect.WithCompressMinBytes(0))
 		_, err = rpc(t, compressed, a, rpcRequest("rpc-gzip", "id", "w"))
 		expectCode(t, err, connect.CodeUnimplemented)
 	})
 	t.Run("wire_status_error_envelopes_and_limits", func(t *testing.T) {
-		valid, _ := proto.Marshal(rpcRequest("rpc-wire", "id", "worker"))
+		wire := attach(t, r.base, a, rpcRequest("rpc-wire", "id", "worker"))
+		valid, _ := proto.Marshal(wire)
 		cases := []struct {
 			name, method, path string
 			body               []byte
@@ -280,7 +331,7 @@ func TestProtocol(t *testing.T) {
 		// No Content-Length: enforce the same cap while consuming a chunked body.
 		status, _, _ := rawRPC(t, r.base, a, "POST", path, io.LimitReader(bytes.NewReader(bytes.Repeat([]byte{0}, 8193)), 8193), nil)
 		assertSame(t, status, 429)
-		res, err := rpc(t, c, a, rpcRequest("rpc-wire", "id", "worker"))
+		res, err := rpc(t, c, a, wire)
 		receipt(t, res, err)
 		assertSame(t, res.Msg.Replayed, false)
 	})
@@ -309,7 +360,7 @@ func TestProtocol(t *testing.T) {
 				case "holder_ref":
 					msg.HolderRef = tc.value
 				}
-				res, err := rpc(t, c, a, msg)
+				res, err := rpc(t, c, a, attach(t, r.base, a, msg))
 				if tc.valid {
 					receipt(t, res, err)
 				} else {
@@ -320,7 +371,7 @@ func TestProtocol(t *testing.T) {
 		for _, chunked := range []bool{false, true} {
 			for _, size := range []int{8191, 8192, 8193} {
 				t.Run(fmt.Sprintf("bytes-%d-chunked-%t", size, chunked), func(t *testing.T) {
-					msg := rpcRequest(fmt.Sprintf("bytes-%d-%t", size, chunked), "id", "worker")
+					msg := attach(t, r.base, a, rpcRequest(fmt.Sprintf("bytes-%d-%t", size, chunked), "id", "worker"))
 					data, err := proto.Marshal(msg)
 					if err != nil {
 						t.Fatal(err)
@@ -350,6 +401,10 @@ func TestProtocol(t *testing.T) {
 		for _, sameID := range []bool{false, true} {
 			const n = 16
 			key := fmt.Sprintf("rpc-race-%v", sameID)
+			session, err := openRPCSession(t, r.base, a, &v1.ResourceId{Namespace: "test", Key: key}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			barrier := make(chan struct{})
 			var wg sync.WaitGroup
 			type result struct {
@@ -362,11 +417,13 @@ func TestProtocol(t *testing.T) {
 				go func(i int) {
 					defer wg.Done()
 					<-barrier
-					id := fmt.Sprintf("id-%d", i)
+					id, sequence := fmt.Sprintf("id-%d", i), i+1
 					if sameID {
-						id = "same"
+						id, sequence = "same", 1
 					}
-					req := connect.NewRequest(rpcRequest(key, id, "worker"))
+					msg := rpcRequest(key, id, "worker")
+					msg.Attempt = rpcAttempt(session, sequence)
+					req := connect.NewRequest(msg)
 					req.Header().Set("Authorization", "Bearer "+a)
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
@@ -430,7 +487,7 @@ func TestProtocol(t *testing.T) {
 		}))
 		defer proxy.Close()
 		lostClient := pintlev1connect.NewLockServiceClient(client, proxy.URL)
-		msg := rpcRequest("rpc-lost", "id", "worker")
+		msg := attach(t, r.base, a, rpcRequest("rpc-lost", "id", "worker"))
 		_, err := rpc(t, lostClient, a, msg)
 		if err == nil {
 			t.Fatal("expected lost response")
@@ -445,7 +502,7 @@ func TestProtocol(t *testing.T) {
 			t.Fatal("no upstream receipt")
 		}
 		r.stop()
-		r = start(runtimeOwner, root, state, config, 3, "P1_ENABLED:true")
+		r = start(runtimeOwner, root, state, config, 3)
 		c = pintlev1connect.NewLockServiceClient(client, r.base)
 		res, err := rpc(t, c, a, msg)
 		receipt(t, res, err)

@@ -20,7 +20,7 @@ See [ADR-012](adr/ADR-012-just-command-interface.md).
 
 ## Validation
 
-`./bin/just test` exited **0**. The [full transcript](just-test-output.txt) records
+`./bin/just test` exited **0**. The full transcript (archived in git history: `docs/just-test-output.txt` at commit 12eb4ea) records
 32 native core and 2 auth tests, 11 SDK top-level tests with Go's race detector,
 normal local integration (34.821s), instrumented integration (39.829s), Buf
 lint/format/breaking/generated-code checks, Rust formatting/Clippy, Just formatting,

@@ -58,7 +58,7 @@ LockService.GetRequestStatus(id)-> Pending | Granted(lease) | Cancelled | Expire
 LockService.CancelPending(id)   -> Cancelled | AlreadyGranted(lease reference) | Terminal
 ```
 
-`GetRequestStatus` recovers retained terminal attempts in P1.1 (including Contended); legacy P1 recovers successful mutation receipts only. `CancelPending` and pending/cancelled/expired states are implemented in P2. `Acquire` uses bounded unary waiting with resumable durable server-owned state. The logical service operation remains server-owned even if one transport connection ends.
+`GetRequestStatus` recovers retained terminal attempts (including Contended). Every lease request requires a session attempt; a request without one is `invalid_argument`. `CancelPending` and pending/cancelled/expired states are implemented in P2. `Acquire` uses bounded unary waiting with resumable durable server-owned state. The logical service operation remains server-owned even if one transport connection ends.
 
 ## Potential messages (sketch; no stability promise)
 

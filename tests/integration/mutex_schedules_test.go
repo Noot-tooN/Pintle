@@ -24,7 +24,7 @@ func launchMutation(t *testing.T, h *sessionHarness, call string, req pintle.Acq
 	return p
 }
 func TestMutexSchedules(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	t.Run("all_three_request_orders", func(t *testing.T) {
 		orders := [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}

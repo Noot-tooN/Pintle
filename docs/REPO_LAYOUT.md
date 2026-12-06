@@ -5,13 +5,11 @@ pintle/
   AGENTS.md
   README.md
   PROJECT_SPEC.md
-  START_HERE_AGENT_PROMPT.md
   docs/
     IMPLEMENTATION_PLAN.md
     GUARANTEES.md
     TEST_PLAN.md
     PROTOCOL_DRAFT.md
-    NAMING.md
     adr/
       ADR-001-server-authoritative.md
       ADR-002-server-owned-acquire.md

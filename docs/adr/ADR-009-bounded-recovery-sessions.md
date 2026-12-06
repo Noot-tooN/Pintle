@@ -140,7 +140,7 @@ must provide an equivalent durable scheduler adapter.
 
 ## Compatibility and limits
 
-P1.1 is selected by `P11_ENABLED=true`, with no flag enabled in default Wrangler
+*Mode flags superseded by [ADR-023](ADR-023-retire-phase-modes.md).* P1.1 is selected by `P11_ENABLED=true`, with no flag enabled in default Wrangler
 configuration. `P1_ENABLED` remains the old capped fixture for regression, and
 P1.1 refuses mixed legacy flags and requests missing an attempt. The SDK's new
 Session preparation methods target P1.1; legacy standalone request constructors

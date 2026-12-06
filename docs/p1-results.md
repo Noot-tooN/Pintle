@@ -48,7 +48,7 @@ The full command runs Buf lint/format/FILE compatibility and regeneration checks
 Rust fmt, 15 native tests, native/Wasm Clippy with warnings denied, release Wasm
 builds, generated Go/SDK/runtime tests with Go's race detector, instrumented
 runtime tests, and restoration of a normal Wasm artifact. The original P0/P0b
-regressions remain included. [p1-test-output.txt](p1-test-output.txt) is the actual
+regressions remain included. p1-test-output.txt (archived in git history: `docs/p1-test-output.txt` at commit 12eb4ea) is the actual
 successful transcript, with only the absolute checkout path normalized. The
 final ordinary integration run took 12.742 seconds, and the instrumented run
 12.680 seconds; these are suite durations, not latency benchmarks. Both exited
@@ -82,7 +82,7 @@ runs also record `lease-histories.json`; no capabilities are included in histori
 | Ordinary Go SDK runtime | Lifecycle/status/ownership, 24 overlapping same-ID requests (one fresh result), 24 distinct contenders (one winner), consumed-and-dropped successful HTTP response, status, restart, retry and cleanup. |
 
 The instrumented P1 suite has **131 leaf scenarios**, including 72 ordered
-histories; [four recorded examples](p1-history-examples.json) are checked in.
+histories; four recorded examples (archived in git history: `docs/p1-history-examples.json` at commit 12eb4ea) are checked in.
 Existing P0 hardening additionally checks 187,240 native prefixes,
 108 controlled schedules, timer races, and 148 independently checked histories.
 

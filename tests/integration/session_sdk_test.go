@@ -32,8 +32,8 @@ func sessionStats(t *testing.T, root, state string) []object {
 	}
 	return result
 }
-func TestP11SDK(t *testing.T) {
-	root, state, config, a, b, r := leaseSetup(t, "P11_ENABLED:true")
+func TestSessionSDK(t *testing.T) {
+	root, state, config, a, b, r := leaseSetup(t)
 	c := sdk(t, r.base, a, client)
 	ctx := context.Background()
 	t.Run("bounded_history_and_explicit_ack", func(t *testing.T) {
@@ -151,7 +151,7 @@ func TestP11SDK(t *testing.T) {
 		g, err := c.TryAcquire(ctx, req)
 		before := requireLease(t, g, err)
 		r.stop()
-		r = start(t, root, state, config, 1, "P11_ENABLED:true")
+		r = start(t, root, state, config, 1)
 		c = sdk(t, r.base, a, client)
 		g, err = c.TryAcquire(ctx, req)
 		after := requireLease(t, g, err)
@@ -167,7 +167,7 @@ func TestP11SDK(t *testing.T) {
 		}
 		assertSame(t, g.Contended, true)
 		r.stop()
-		r = start(t, root, state, config, 2, "P11_ENABLED:true")
+		r = start(t, root, state, config, 2)
 		c = sdk(t, r.base, a, client)
 		_, err = c.TryAcquire(ctx, req)
 		expectCode(t, err, connect.CodeFailedPrecondition)

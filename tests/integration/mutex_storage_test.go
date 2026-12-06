@@ -13,13 +13,13 @@ import (
 func restartSessionHarness(h *sessionHarness) {
 	h.r.stop()
 	h.activation++
-	h.r = start(h.t, h.root, h.state, h.config, h.activation, "P2_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
+	h.r = start(h.t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
 }
 func TestMutexStorage(t *testing.T) {
 	t.Run("lossless_counters_and_exhaustion", func(t *testing.T) {
 		for _, seed := range []uint64{(1 << 53) - 1, 1 << 53, (1 << 53) + 1, ^uint64(0) - 1, ^uint64(0)} {
 			t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
-				h := configuredSessionHarness(t, "P2_ENABLED:true")
+				h := newSessionHarness(t)
 				defer func() { h.r.stop() }()
 				s := h.open(t, "precision")
 				h.r.stop()
@@ -71,7 +71,7 @@ func TestMutexStorage(t *testing.T) {
 	t.Run("independent_counter_exhaustion", func(t *testing.T) {
 		for _, pair := range [][2]string{{"18446744073709551615", "42"}, {"42", "18446744073709551615"}} {
 			t.Run(pair[0]+"-"+pair[1], func(t *testing.T) {
-				h := configuredSessionHarness(t, "P2_ENABLED:true")
+				h := newSessionHarness(t)
 				defer func() { h.r.stop() }()
 				s := h.open(t, "exhaustion")
 				h.r.stop()
@@ -88,7 +88,7 @@ func TestMutexStorage(t *testing.T) {
 		}
 	})
 	t.Run("complete_rollback", func(t *testing.T) {
-		h := configuredSessionHarness(t, "P2_ENABLED:true")
+		h := newSessionHarness(t)
 		defer h.r.stop()
 		for _, kind := range []string{"sql", "error"} {
 			completed := false

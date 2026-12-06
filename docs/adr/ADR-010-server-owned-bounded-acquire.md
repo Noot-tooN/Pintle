@@ -123,7 +123,7 @@ prepared request before sending if recovery across application restarts matters.
 
 ## Compatibility, cost, and evidence limits
 
-Use `P2_ENABLED=true`; it cannot be mixed with P1/P1.1/P0 fixtures. No mode is
+*Mode flags superseded by [ADR-023](ADR-023-retire-phase-modes.md).* Use `P2_ENABLED=true`; it cannot be mixed with P1/P1.1/P0 fixtures. No mode is
 enabled by default. The `mutex-v1` routing identity and all fencing/lease keys are
 preserved. Session records add optional waiting metadata; old records remain
 readable. Production upgrades/downgrades and old permanent P1 receipt migration

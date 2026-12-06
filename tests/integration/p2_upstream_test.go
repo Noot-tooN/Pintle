@@ -18,7 +18,7 @@ import (
 )
 
 func TestP2ExpiredQueueHead(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	for _, now := range []uint64{600999, 601000, 601001} {
 		t.Run(fmt.Sprint(now), func(t *testing.T) {
@@ -128,7 +128,7 @@ func (w *controlledMaintenanceHTTP) Do(req *http.Request) (*http.Response, error
 }
 
 func TestP2MaintenanceSuccessorRecovery(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	s := h.open(t, "maintenance-generations")
 	a, err := s.NewAcquire("old-owner", time.Minute)

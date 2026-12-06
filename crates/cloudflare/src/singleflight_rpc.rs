@@ -14,10 +14,8 @@ use worker::*;
 pub(super) const PREFIX: &str = "/pintle.v1.SingleflightService/";
 pub(super) const INTERNAL: &str = "/internal/singleflight/";
 pub(super) fn enabled(env: &Env) -> bool {
-    lease_rpc::waiting_enabled(env)
-        && env
-            .var("PINTLE_SINGLEFLIGHT_ENABLED")
-            .is_ok_and(|v| v.to_string() == "true")
+    env.var("PINTLE_SINGLEFLIGHT_ENABLED")
+        .is_ok_and(|v| v.to_string() == "true")
 }
 pub(super) fn known(method: &str) -> bool {
     matches!(

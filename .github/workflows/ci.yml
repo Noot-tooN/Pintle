@@ -1,4 +1,4 @@
-name: Pintle local correctness
+name: CI
 on:
   push:
   pull_request:

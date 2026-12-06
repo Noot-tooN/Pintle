@@ -89,7 +89,7 @@ test-runtime filter='.*':
     ./bin/go test -race -count=1 -timeout=3m -v ./tests/integration -run "$1"
 
 # Run controlled-clock/fault tests; always restore normal Wasm, including on failure.
-test-hardening filter='TestMutexStorage|TestMutexSchedules|TestP1Deterministic|TestP11Deterministic|TestP2|TestP3CredentialTimeBoundaries|TestP4|TestSingleflightStorage|TestSingleflightCacheFillProcesses':
+test-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministic|TestSessionDeterministic|TestP2|TestP3CredentialTimeBoundaries|TestP4|TestSingleflightStorage|TestSingleflightCacheFillProcesses':
     restore() {
       status=$?
       trap - EXIT
@@ -179,7 +179,7 @@ staging-check:
     assert.deepEqual(c.observability, {enabled:true});
     assert.equal(c.routes, undefined);
     assert.equal(c.route, undefined);
-    assert.deepEqual(c.vars, {P2_ENABLED:'true', PINTLE_SINGLEFLIGHT_ENABLED:'true', PINTLE_AUTH_MODE:'static', PINTLE_METRICS:'true'});
+    assert.deepEqual(c.vars, {PINTLE_SINGLEFLIGHT_ENABLED:'true', PINTLE_AUTH_MODE:'static', PINTLE_METRICS:'true'});
     assert.deepEqual(c.build, {command:'./bin/just build'});
     assert.deepEqual(c.durable_objects, {bindings:[{name:'AUTHORITIES',class_name:'PintleAuthority'}]});
     assert.deepEqual(c.migrations, [{tag:'p0-sqlite-v1',new_sqlite_classes:['PintleAuthority']}]);

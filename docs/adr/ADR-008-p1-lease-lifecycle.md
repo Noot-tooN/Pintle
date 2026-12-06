@@ -108,7 +108,7 @@ Buf generates Go messages/Connect clients and Prost Rust messages. The existing
 narrow binary unary Connect Fetch adapter now exposes TryAcquire, Renew, Release,
 and GetRequestStatus. No third-party JavaScript coordination algorithm is used.
 
-P1 is enabled only with `P1_ENABLED=true`; default Wrangler configuration enables
+*Mode flags superseded by [ADR-023](ADR-023-retire-phase-modes.md).* P1 is enabled only with `P1_ENABLED=true`; default Wrangler configuration enables
 no service fixture. P1 rejects mixed P0/P0b modes. Its DO identity is the canonical
 JSON tuple `(authenticated tenant, namespace, "mutex-v1", resource key)`. P0's
 disposable experiment uses a different primitive identity. This is isolation of

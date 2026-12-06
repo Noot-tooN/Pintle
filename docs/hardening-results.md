@@ -33,7 +33,7 @@ core tests, native/Wasm Clippy with warnings denied, release Wasm builds, the
 normal P0/P0b integration suite, and the instrumented hardening suite. Bootstrap
 was already completed in P0b; no dependency installation was needed here.
 
-The full transcript is [hardening-test-output.txt](hardening-test-output.txt).
+The full transcript is hardening-test-output.txt (archived in git history: `docs/hardening-test-output.txt` at commit 12eb4ea).
 Only the absolute checkout path is normalized. The final normal Go integration
 run took 11.001 seconds and the instrumented run 5.247 seconds; these are test
 durations, not latency benchmarks. Remote Linux CI has **NOT RUN** because nothing
@@ -118,7 +118,7 @@ responses must match the model exactly.
 The checker is bounded to at most twelve operations for one resource, starting
 empty. Actual scheduled histories contain two to four operations. The native
 model separately covers nonzero counter starts and exhaustion. A small set of
-recorded examples is in [hardening-history-examples.json](hardening-history-examples.json);
+recorded examples is in hardening-history-examples.json (archived in git history: `docs/hardening-history-examples.json` at commit 12eb4ea);
 the complete events and histories are in each run's `histories.json`.
 
 Cancellation by itself does not establish that no grant occurred. In the

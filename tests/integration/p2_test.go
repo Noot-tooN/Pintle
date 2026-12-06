@@ -10,7 +10,7 @@ import (
 )
 
 func TestP2SDK(t *testing.T) {
-	_, _, _, a, _, r := leaseSetup(t, "P2_ENABLED:true")
+	_, _, _, a, _, r := leaseSetup(t)
 	defer r.stop()
 	c := sdk(t, r.base, a, client)
 	ctx := context.Background()

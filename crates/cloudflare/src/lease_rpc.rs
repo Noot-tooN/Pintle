@@ -12,7 +12,7 @@ use worker::*;
 const PREFIX: &str = "/pintle.v1.LockService/";
 const SEMAPHORE_PREFIX: &str = "/pintle.v1.SemaphoreService/";
 const SEMAPHORE_INTERNAL: &str = "/internal/semaphore/";
-const INTERNAL: &str = "/internal/p1/";
+const INTERNAL: &str = "/internal/mutex/";
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues, catch)]
@@ -22,18 +22,6 @@ pub(crate) fn new_token() -> Result<String> {
     let bytes = js_sys::Uint8Array::new_with_length(32);
     random_values(&bytes)?;
     Ok(bytes.to_vec().iter().map(|b| format!("{b:02x}")).collect())
-}
-pub fn enabled(env: &Env) -> bool {
-    sessions_enabled(env) || env.var("P1_ENABLED").is_ok_and(|v| v.to_string() == "true")
-}
-pub fn waiting_enabled(env: &Env) -> bool {
-    env.var("P2_ENABLED").is_ok_and(|v| v.to_string() == "true")
-}
-pub fn sessions_enabled(env: &Env) -> bool {
-    waiting_enabled(env)
-        || env
-            .var("P11_ENABLED")
-            .is_ok_and(|v| v.to_string() == "true")
 }
 pub fn is_internal(req: &Request) -> bool {
     req.path().starts_with(INTERNAL)
@@ -49,12 +37,11 @@ enum WaitKind {
 enum Operation {
     Execute {
         command: Command,
-        // Optional only for the legacy P1 fixture; authority validates the mode.
-        attempt: Option<session::Frame>,
+        attempt: session::Frame,
     },
     Wait {
         command: Command,
-        attempt: Option<session::Frame>,
+        attempt: session::Frame,
         duration: u64,
         kind: WaitKind,
     },
@@ -63,16 +50,6 @@ enum Operation {
         id: String,
         through: u64,
     },
-}
-impl Operation {
-    fn accepts_session_mode(&self, use_sessions: bool) -> bool {
-        match self {
-            Self::Execute { attempt, .. } | Self::Wait { attempt, .. } => {
-                attempt.is_some() == use_sessions
-            }
-            Self::OpenSession | Self::AcknowledgeSession { .. } => use_sessions,
-        }
-    }
 }
 struct Input {
     resource: ResourceId,
@@ -215,15 +192,13 @@ fn acquisition(r: &TryAcquireRequest, semaphore: bool) -> RpcResult<Command> {
 fn decimal(s: &str) -> RpcResult<u64> {
     pintle_core::counter(s).map_err(|_| invalid("invalid decimal counter"))
 }
-fn frame(a: Option<RequestAttempt>) -> RpcResult<Option<session::Frame>> {
-    a.map(|a| {
-        Ok(session::Frame {
-            session_id: a.session_id,
-            sequence: decimal(&a.sequence)?,
-            acknowledged: decimal(&a.acknowledged_through)?,
-        })
+fn frame(a: Option<RequestAttempt>) -> RpcResult<session::Frame> {
+    let a = a.ok_or_else(|| invalid("session attempt required"))?;
+    Ok(session::Frame {
+        session_id: a.session_id,
+        sequence: decimal(&a.sequence)?,
+        acknowledged: decimal(&a.acknowledged_through)?,
     })
-    .transpose()
 }
 pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
     let start = Date::now().as_millis();
@@ -234,16 +209,6 @@ pub async fn gateway(req: Request, env: &Env) -> Result<Response> {
 }
 async fn gateway_inner(mut req: Request, env: &Env) -> Result<Response> {
     let result = async {
-        if (waiting_enabled(env)
-            && env
-                .var("P11_ENABLED")
-                .is_ok_and(|v| v.to_string() == "true"))
-            || !enabled(env)
-            || (sessions_enabled(env)
-                && env.var("P1_ENABLED").is_ok_and(|v| v.to_string() == "true"))
-        {
-            return Err(unavailable());
-        }
         let path = req.path();
         let singleflight = path.starts_with(flights::PREFIX);
         let semaphore = path.starts_with(SEMAPHORE_PREFIX);
@@ -253,9 +218,6 @@ async fn gateway_inner(mut req: Request, env: &Env) -> Result<Response> {
             }
             (flights::PREFIX, flights::INTERNAL, "singleflight-v1")
         } else if semaphore {
-            if !waiting_enabled(env) {
-                return Err(unavailable());
-            }
             (SEMAPHORE_PREFIX, SEMAPHORE_INTERNAL, "semaphore-v1")
         } else {
             (PREFIX, INTERNAL, "mutex-v1")
@@ -278,12 +240,8 @@ async fn gateway_inner(mut req: Request, env: &Env) -> Result<Response> {
                     | "AcknowledgeSession"
             )
         };
-        if !known || (matches!(method, "Acquire" | "CancelPending") && !waiting_enabled(env)) {
-            return Err(RpcError::new(
-                "unimplemented",
-                "unknown or disabled RPC",
-                501,
-            ));
+        if !known {
+            return Err(RpcError::new("unimplemented", "unknown RPC", 501));
         }
         transport_headers(&req)?;
         let mut schedule = Schedule::new(env, &req).map_err(|_| unavailable())?;
@@ -555,9 +513,6 @@ pub async fn authority(
     notifications: &crate::notify::Notifications,
 ) -> Result<Response> {
     let result = async {
-        if !enabled(env) {
-            return Err(unavailable());
-        }
         let mut schedule = Schedule::new(env, &req).map_err(|_| unavailable())?;
         schedule
             .at("authority_start")
@@ -579,9 +534,6 @@ pub async fn authority(
             return flights::execute(state, schedule, subject, deadline, method, action).await;
         }
         let semaphore = path.starts_with(SEMAPHORE_INTERNAL);
-        if semaphore && !waiting_enabled(env) {
-            return Err(unavailable());
-        }
         let method = path
             .strip_prefix(if semaphore {
                 SEMAPHORE_INTERNAL
@@ -590,12 +542,6 @@ pub async fn authority(
             })
             .ok_or_else(unavailable)?;
         let input = decode(method, &body(&mut req).await?, semaphore)?;
-        let use_sessions = sessions_enabled(env);
-        if !input.operation.accepts_session_mode(use_sessions) {
-            return Err(invalid(
-                "P1.1 requires a session attempt; legacy P1 is a separate fixture",
-            ));
-        }
         let subscription = if matches!(
             input.operation,
             Operation::Wait {
@@ -611,7 +557,6 @@ pub async fn authority(
         } else {
             None
         };
-        let nonce = new_token().map_err(|_| unavailable())?;
         let fault = schedule
             .at("before_commit")
             .await
@@ -626,15 +571,12 @@ pub async fn authority(
         .map_err(|_| unavailable())?;
         // Arm a durable fallback BEFORE admitting any session mutation. A crash
         // after commit cannot strand cleanup by losing the subsequent scheduling.
-        if use_sessions {
-            arm_fallback(&storage, env)
-                .await
-                .map_err(|_| unavailable())?;
-        }
+        arm_fallback(&storage, env)
+            .await
+            .map_err(|_| unavailable())?;
         // Alarm persistence may yield; enforce the deadline again immediately
         // before admitting the synchronous transaction.
         check_deadline(schedule.now(), deadline)?;
-        let use_waiting = waiting_enabled(env);
         let query_subject = subject.clone();
         let operation = input.operation.clone();
         // Sample time at entry to the synchronous transaction. No awaits inside.
@@ -650,79 +592,44 @@ pub async fn authority(
             } else if pintle_core::semaphore::is_semaphore(&tx)? {
                 return Err("primitive mismatch".into());
             }
-            let result = if use_waiting {
-                let action = match &operation {
-                    Operation::Wait {
-                        command,
-                        attempt,
-                        duration,
-                        kind,
-                    } => waiting::Action::Acquire {
-                        frame: attempt.as_ref().ok_or("missing attempt")?,
-                        command,
-                        duration: *duration,
-                        cancel: matches!(kind, WaitKind::CancelPending),
-                    },
-                    Operation::OpenSession => waiting::Action::Open,
-                    Operation::AcknowledgeSession { id, through } => waiting::Action::Acknowledge {
-                        id,
-                        through: *through,
-                    },
-                    Operation::Execute { command, attempt } => waiting::Action::Execute {
-                        frame: attempt.as_ref().ok_or("missing attempt")?,
-                        command,
-                    },
-                };
+            let action = match &operation {
+                Operation::Wait {
+                    command,
+                    attempt,
+                    duration,
+                    kind,
+                } => waiting::Action::Acquire {
+                    frame: attempt,
+                    command,
+                    duration: *duration,
+                    cancel: matches!(kind, WaitKind::CancelPending),
+                },
+                Operation::OpenSession => waiting::Action::Open,
+                Operation::AcknowledgeSession { id, through } => waiting::Action::Acknowledge {
+                    id,
+                    through: *through,
+                },
+                Operation::Execute { command, attempt } => waiting::Action::Execute {
+                    frame: attempt,
+                    command,
+                },
+            };
+            let result =
                 waiting::apply_with_tokens(&mut tx, &subject, action, clock.now(), &mut || {
                     new_token().map_err(|e| e.to_string())
-                })?
-            } else if use_sessions {
-                match &operation {
-                    Operation::OpenSession => session::open(&mut tx, &subject, clock.now())?,
-                    Operation::AcknowledgeSession { id, through } => {
-                        session::ack(&mut tx, &subject, id, *through, clock.now())?
-                    }
-                    Operation::Execute { command, attempt }
-                    | Operation::Wait {
-                        command, attempt, ..
-                    } => session::execute(
-                        &mut tx,
-                        &subject,
-                        attempt.as_ref().ok_or("missing attempt")?,
-                        command,
-                        clock.now(),
-                        &nonce,
-                    )?,
-                }
-            } else {
-                let command = match &operation {
-                    Operation::Execute { command, .. } | Operation::Wait { command, .. } => command,
-                    _ => return Err("session management requires sessions".into()),
-                };
-                session::Output::Operation(lease::execute(
-                    &mut tx,
-                    &subject,
-                    command,
-                    clock.now(),
-                    &nonce,
-                )?)
-            };
+                })?;
             serde_json::to_string(&result).map_err(|e| e.to_string())
         })
         .map_err(|_| unavailable())?;
-        if use_waiting {
-            notifications.notify();
-        }
+        notifications.notify();
         schedule
             .at("after_commit")
             .await
             .map_err(|_| unavailable())?;
         schedule.sync(&storage).await.map_err(|_| unavailable())?;
-        if use_sessions {
-            schedule_cleanup(&storage, env, schedule.now())
-                .await
-                .map_err(|_| unavailable())?;
-        }
+        schedule_cleanup(&storage, env, schedule.now())
+            .await
+            .map_err(|_| unavailable())?;
         let mut reply: session::Output = serde_json::from_str(&json).map_err(|_| unavailable())?;
         if let Some(subscription) = subscription {
             let Operation::Wait {
@@ -755,7 +662,7 @@ pub async fn authority(
                 check_deadline(schedule.now(), deadline)?;
                 let sql = storage.sql();
                 let subject = query_subject.clone();
-                let frame = attempt.clone().ok_or_else(unavailable)?;
+                let frame = attempt.clone();
                 let id = command.id().to_owned();
                 let clock = schedule.clone();
                 let json = atomic(&storage, move || {
@@ -826,12 +733,7 @@ async fn schedule_cleanup(storage: &Storage, _env: &Env, now: u64) -> Result<()>
         fault: None,
         writes: 0,
     };
-    let next = if waiting_enabled(_env) {
-        waiting::next_wakeup(&tx)
-    } else {
-        session::next_expiry(&tx)
-    }
-    .map_err(Error::RustError)?;
+    let next = waiting::next_wakeup(&tx).map_err(Error::RustError)?;
     if let Some(next) = next {
         let floor = pintle_core::counter(
             &tx.get("clock")
@@ -871,9 +773,6 @@ async fn alarm_inner(
     state: &State,
     notifications: &crate::notify::Notifications,
 ) -> Result<Response> {
-    if !sessions_enabled(env) {
-        return Response::ok("no session cleanup");
-    }
     let storage = state.storage();
     // Re-arm before cleanup so errors also leave an independent durable retry.
     arm_fallback(&storage, env).await?;
@@ -888,25 +787,18 @@ async fn alarm_inner(
         None,
     )?;
     let clock = schedule.clone();
-    let use_waiting = waiting_enabled(env);
     let result = atomic(&storage, move || {
         let mut tx = SqlTransaction {
             sql,
             fault,
             writes: 0,
         };
-        let result = if use_waiting {
-            waiting::drive_with_tokens(&mut tx, clock.now(), &mut || {
-                new_token().map_err(|e| e.to_string())
-            })?
-        } else {
-            session::cleanup(&mut tx, clock.now())?
-        };
+        let result = waiting::drive_with_tokens(&mut tx, clock.now(), &mut || {
+            new_token().map_err(|e| e.to_string())
+        })?;
         serde_json::to_string(&result).map_err(|e| e.to_string())
     })?;
-    if use_waiting {
-        notifications.notify();
-    }
+    notifications.notify();
     storage.sync().await?;
     let rejection: Option<Rejection> = serde_json::from_str(&result)?;
     if rejection.is_some() {

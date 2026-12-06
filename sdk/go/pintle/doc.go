@@ -9,9 +9,8 @@
 //
 // For explicit recovery/persistence, OpenSession for one Resource. Prepare operations
 // with Session.NewAcquire, NewWaitAcquire, NewRenew or NewRelease. Retain each
-// request unchanged across retries, including its Attempt. Package-level request
-// constructors omit sessions and are for the earlier focused protocol modes, not
-// the current service. Client and Session methods support concurrent callers;
+// request unchanged across retries, including its Attempt; the server rejects
+// requests without one. Client and Session methods support concurrent callers;
 // callers own request immutability and acknowledgement ordering.
 //
 // A nil RPC error is not necessarily ownership: inspect Contended, State and

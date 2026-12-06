@@ -183,7 +183,7 @@ Keep a bound client instead of calling Semaphore for every job. See the
 
 ## Singleflight cache fills
 
-On a Worker with `P2_ENABLED=true` and `PINTLE_SINGLEFLIGHT_ENABLED=true`,
+On a Worker with `PINTLE_SINGLEFLIGHT_ENABLED=true`,
 call `CacheFill` on the client returned by `pintle.New`. Use a shared cache
 and include everything that changes the answer in the resource key. Here the
 application supplies `cache` and `origin`. A cache miss is `hit == false`.
@@ -251,10 +251,9 @@ or control its acknowledgement and recovery.
    ACK a contiguous prefix only after every outcome in that prefix has been safely
    consumed or persisted. ACK reclaims recovery evidence; it is not Release.
 
-Package-level `NewAcquire`, `NewRenew`, `NewRelease` and `GetRequestStatus` omit a
-session attempt for earlier focused protocol modes. They remain for those tests;
-use Session constructors and `GetAttemptStatus`/`Session.Status` with the current
-P2 service. Request fields are exported for serialization, not permission to mutate
+Every lease request needs a session attempt, so prepare requests with the Session
+constructors and observe them with `GetAttemptStatus` or `Session.Status`. The
+Client rejects a request without an `Attempt`. Request fields are exported for serialization, not permission to mutate
 an already prepared retry identity. Client/Session methods are concurrency-safe;
 applications must coordinate ACKs across concurrently issued sequences.
 

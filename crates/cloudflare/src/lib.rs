@@ -114,7 +114,7 @@ pub async fn main(req: worker::Request, env: Env, _ctx: Context) -> Result<Respo
     if req.path().starts_with("/pintle.v1.") {
         return lease_rpc::gateway(req, &env).await;
     }
-    if req.path() == "/health" && req.method() == Method::Get && lease_rpc::enabled(&env) {
+    if req.path() == "/health" && req.method() == Method::Get {
         return Response::ok("pintle-mutex");
     }
     Response::error("not found", 404)

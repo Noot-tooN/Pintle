@@ -54,7 +54,7 @@ and the [boundary tests](../../crates/core/tests/singleflight.rs) locally.
 ```
 
 The local Worker exposes the [experimental unary Connect service](../../proto/pintle/v1/singleflight.proto)
-when both `P2_ENABLED=true` and `PINTLE_SINGLEFLIGHT_ENABLED=true` are set.
+when `PINTLE_SINGLEFLIGHT_ENABLED=true` is set (originally also `P2_ENABLED=true`; see ADR-023).
 It uses the existing authenticated gateway and a distinct SQLite Durable Object
 per tenant, namespace, primitive and resource. One synchronous transaction stores
 the authority clock, generation counter, memberships, private tickets and result.

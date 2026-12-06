@@ -35,7 +35,7 @@ func TestHostedLifecycleLocally(t *testing.T) {
 	restart := func() string {
 		r.stop()
 		activation++
-		r = start(t, root, state, config, activation, "P2_ENABLED:true", "PINTLE_AUTH_MODE:static", "PINTLE_METRICS:true")
+		r = start(t, root, state, config, activation, "PINTLE_AUTH_MODE:static", "PINTLE_METRICS:true")
 		return r.base
 	}
 	ctl := hosted.LifecycleControl{

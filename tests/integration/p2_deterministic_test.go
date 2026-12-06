@@ -55,7 +55,7 @@ func releaseCall(r pintle.ReleaseRequest) func(context.Context, *pintle.Client) 
 	return func(ctx context.Context, c *pintle.Client) (any, error) { return c.Release(ctx, r) }
 }
 func TestP2Deterministic(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	t.Run("registration_release_gap", func(t *testing.T) {
 		for _, releaseBeforeSubscribe := range []bool{false, true} {
@@ -163,7 +163,7 @@ func TestP2Deterministic(t *testing.T) {
 		resumePending(h, t, req, 1000)
 		h.r.stop()
 		h.activation++
-		h.r = start(t, h.root, h.state, h.config, h.activation, "P2_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
+		h.r = start(t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
 		assertSame(t, waitStatus(h, t, req, 1001).Waiting, pintle.Pending)
 		rel, _ := s.NewRelease(*l)
 		h.do(t, 1001, releaseCall(rel))
@@ -179,7 +179,7 @@ func TestP2Deterministic(t *testing.T) {
 }
 
 func TestP2Rollback(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	for _, operation := range []string{"register", "cancel", "release-grant"} {
 		for _, kind := range []string{"sql", "error"} {
@@ -244,7 +244,7 @@ func TestP2Rollback(t *testing.T) {
 func TestP2Alarm(t *testing.T) {
 	for _, mode := range []string{"normal", "restart", "rollback"} {
 		t.Run(mode, func(t *testing.T) {
-			h := configuredSessionHarness(t, "P2_ENABLED:true", "PINTLE_TEST_REAL_ALARM:true")
+			h := newSessionHarness(t, "PINTLE_TEST_REAL_ALARM:true")
 			defer func() { h.r.stop() }()
 			alarm := h.c.hold("alarm", "alarm_start")
 			s, _ := p2owner(h, t, "alarm")
@@ -255,7 +255,7 @@ func TestP2Alarm(t *testing.T) {
 				h.r.stop()
 				h.activation++
 				alarm = h.c.hold("alarm", "alarm_start")
-				h.r = start(t, h.root, h.state, h.config, h.activation, "P2_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
+				h.r = start(t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
 				arrived(t, alarm)
 			}
 			if mode == "rollback" {
@@ -282,7 +282,7 @@ func TestP2Alarm(t *testing.T) {
 }
 
 func TestP2CapacityAndIdle(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	s, _ := p2owner(h, t, "capacity")
 	type held struct {
@@ -366,7 +366,7 @@ func TestP2CapacityAndIdle(t *testing.T) {
 func TestP2UnknownCommit(t *testing.T) {
 	for _, stage := range []string{"before_commit", "after_sync", "grant_after_sync"} {
 		t.Run(stage, func(t *testing.T) {
-			h := configuredSessionHarness(t, "P2_ENABLED:true")
+			h := newSessionHarness(t)
 			defer func() { h.r.stop() }()
 			s, l := p2owner(h, t, "unknown")
 			req, _ := s.NewWaitAcquire("waiter", pintle.WaitOptions{LeaseTTL: time.Second, WaitTimeout: 5 * time.Second})
@@ -385,7 +385,7 @@ func TestP2UnknownCommit(t *testing.T) {
 			h.r.stop()
 			h.wait(t, p)
 			h.activation++
-			h.r = start(t, h.root, h.state, h.config, h.activation, "P2_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
+			h.r = start(t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
 			q := h.do(t, 1001, func(ctx context.Context, c *pintle.Client) (any, error) {
 				return c.GetAttemptStatus(ctx, req.Acquisition.Resource, req.Acquisition.RequestID, req.Acquisition.Attempt)
 			})
@@ -410,7 +410,7 @@ func TestP2UnknownCommit(t *testing.T) {
 }
 
 func TestP2DuplicateAndDisconnect(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	for _, disconnect := range []bool{false, true} {
 		t.Run(fmt.Sprint(disconnect), func(t *testing.T) {
@@ -453,7 +453,7 @@ func TestP2DuplicateAndDisconnect(t *testing.T) {
 }
 
 func TestP2SDKResumesSameIntent(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer h.r.stop()
 	s, l := p2owner(h, t, "resume")
 	req, _ := s.NewWaitAcquire("waiter", pintle.WaitOptions{LeaseTTL: time.Second, WaitTimeout: 5 * time.Second})

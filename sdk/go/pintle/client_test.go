@@ -21,7 +21,7 @@ func TestTTLValidationAndStablePreparedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ttl := range []time.Duration{0, 99 * time.Millisecond, 100*time.Millisecond + time.Nanosecond, 60*time.Second + time.Millisecond} {
-		a, err := NewAcquire(Resource{"test", "key"}, "worker", ttl)
+		a, err := newAcquire(Resource{"test", "key"}, "worker", ttl)
 		if err != nil {
 			t.Fatal(err)
 		}

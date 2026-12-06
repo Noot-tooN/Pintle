@@ -38,9 +38,15 @@ func TestDefaultBuildIgnoresTestController(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(vars) })
-	r := start(t, root, filepath.Join(run, "state"), protocolConfig(t, root, run), 0, "P1_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+server.URL)
+	r := start(t, root, filepath.Join(run, "state"), protocolConfig(t, root, run), 0, "PINTLE_TEST_SCHEDULER:"+server.URL)
 	defer r.stop()
-	req := connect.NewRequest(rpcRequest("disabled-hooks", "id", "alice"))
+	msg := rpcRequest("disabled-hooks", "id", "alice")
+	session, err := openRPCSession(t, r.base, credential, msg.Resource, map[string]string{"X-Pintle-Test-Call": "poison"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.Attempt = rpcAttempt(session, 1)
+	req := connect.NewRequest(msg)
 	req.Header().Set("Authorization", "Bearer "+credential)
 	req.Header().Set("X-Pintle-Test-Call", "poison")
 	response, err := v1.NewLockServiceClient(client, r.base).TryAcquire(context.Background(), req)

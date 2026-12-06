@@ -35,7 +35,7 @@ repository push, or full mutex implementation was performed.
 
 **P0b follow-up (2026-10-25):** unary binary Protobuf/Connect now passes through
 the compiled Worker and DO with a generated Go client. See
-[p0b-results.md](p0b-results.md) and [p0b-test-output.txt](p0b-test-output.txt).
+[p0b-results.md](p0b-results.md) and p0b-test-output.txt (archived in git history: `docs/p0b-test-output.txt` at commit 12eb4ea).
 The full P0 regression suite also passed again. The original report below records
 P0's scope at completion; its P0b “NOT RUN” and next-step notes are historical.
 The current `just test` additionally runs code-generation/compatibility
@@ -143,7 +143,7 @@ no index was initialized.
 | Formatting/lint | rustfmt and native/Wasm Clippy with warnings denied. | PASS |
 | Dependency audit | `npm audit --audit-level=moderate`: zero vulnerabilities in final locked graph. | PASS at test time |
 
-See [p0-test-output.txt](p0-test-output.txt) for the actual test transcript (only
+See p0-test-output.txt (archived in git history: `docs/p0-test-output.txt` at commit 12eb4ea) for the actual test transcript (only
 the absolute checkout path is normalized). Seven integration scenario groups
 passed; the standalone `TestClientProcess` reports SKIP in the parent process
 because it is a helper. It is actually run in all 36 child processes.

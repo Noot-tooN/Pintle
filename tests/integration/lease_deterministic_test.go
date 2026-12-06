@@ -35,6 +35,7 @@ type leaseJob struct {
 	ttl                   time.Duration
 	before, after         *gate
 	done                  chan struct{}
+	session               *pintle.Session
 	grant                 *pintle.GrantResult
 	released              *pintle.ReleaseResult
 	status                *pintle.Status
@@ -47,12 +48,16 @@ type leaseHarness struct {
 	r                         *runtime
 	number, activation        int
 	histories                 []object
+	// One recovery session per resource. Requests are prepared once per
+	// (key, method, id) so every retry reuses the identical attempt.
+	sessions map[string]*pintle.Session
+	requests map[[3]string]any
 }
 
 func newLeaseHarness(t *testing.T) *leaseHarness {
 	c := newController(t)
-	root, state, config, a, b, r := p1setup(t, "PINTLE_TEST_SCHEDULER:"+c.server.URL)
-	h := &leaseHarness{t: t, c: c, root: root, state: state, config: config, a: a, b: b, r: r}
+	root, state, config, a, b, r := leaseSetup(t, "PINTLE_TEST_SCHEDULER:"+c.server.URL)
+	h := &leaseHarness{t: t, c: c, root: root, state: state, config: config, a: a, b: b, r: r, sessions: map[string]*pintle.Session{}, requests: map[[3]string]any{}}
 	t.Cleanup(func() {
 		c.mu.Lock()
 		events := append([]string(nil), c.events...)
@@ -64,8 +69,56 @@ func newLeaseHarness(t *testing.T) *leaseHarness {
 	})
 	return h
 }
+func (h *leaseHarness) prepare(t *testing.T, method, key, id string, l pintle.Lease, ttl time.Duration) any {
+	t.Helper()
+	if method == "status" {
+		for k, r := range h.requests {
+			if k[0] == key && k[2] == id {
+				return r
+			}
+		}
+		t.Fatalf("status for unprepared request %s/%s", key, id)
+	}
+	k := [3]string{key, method, id}
+	if r, ok := h.requests[k]; ok {
+		return r
+	}
+	s := h.sessions[key]
+	if s == nil {
+		// Sessions open at the earliest logical time used for any resource.
+		p := h.do(t, "open", key, "", pintle.Lease{}, 0, 1000)
+		if p.err != nil {
+			t.Fatal(p.err)
+		}
+		s = p.session
+		h.sessions[key] = s
+	}
+	var r any
+	switch method {
+	case "acquire":
+		a := must(s.NewAcquire("worker", ttl))
+		a.RequestID = id
+		r = a
+	case "renew":
+		a := must(s.NewRenew(l, ttl))
+		a.RequestID = id
+		r = a
+	case "release":
+		a := must(s.NewRelease(l))
+		a.RequestID = id
+		r = a
+	default:
+		panic(method)
+	}
+	h.requests[k] = r
+	return r
+}
 func (h *leaseHarness) queue(t *testing.T, method, key, id string, l pintle.Lease, ttl time.Duration, now uint64) *leaseJob {
 	t.Helper()
+	var request any
+	if method != "open" {
+		request = h.prepare(t, method, key, id, l, ttl)
+	}
 	h.number++
 	p := &leaseJob{call: fmt.Sprintf("lease-%d", h.number), method: method, key: key, id: id, now: now, lease: l, ttl: ttl, done: make(chan struct{})}
 	begin := h.c.hold(p.call, "gateway_start")
@@ -77,15 +130,27 @@ func (h *leaseHarness) queue(t *testing.T, method, key, id string, l pintle.Leas
 	go func() {
 		defer close(p.done)
 		defer cancel()
+		resource := pintle.Resource{Namespace: "test", Key: key}
 		switch method {
+		case "open":
+			p.session, p.err = c.OpenSession(ctx, resource)
 		case "acquire":
-			p.grant, p.err = c.TryAcquire(ctx, acq(key, id, ttl))
+			p.grant, p.err = c.TryAcquire(ctx, request.(pintle.AcquireRequest))
 		case "renew":
-			p.grant, p.err = c.Renew(ctx, pintle.RenewRequest{Lease: l, RequestID: id, TTL: ttl})
+			p.grant, p.err = c.Renew(ctx, request.(pintle.RenewRequest))
 		case "release":
-			p.released, p.err = c.Release(ctx, pintle.ReleaseRequest{Lease: l, RequestID: id})
+			p.released, p.err = c.Release(ctx, request.(pintle.ReleaseRequest))
 		case "status":
-			p.status, p.err = c.GetRequestStatus(ctx, pintle.Resource{Namespace: "test", Key: key}, id)
+			var attempt *pintle.Attempt
+			switch r := request.(type) {
+			case pintle.AcquireRequest:
+				attempt = r.Attempt
+			case pintle.RenewRequest:
+				attempt = r.Attempt
+			case pintle.ReleaseRequest:
+				attempt = r.Attempt
+			}
+			p.status, p.err = c.GetAttemptStatus(ctx, resource, id, attempt)
 		default:
 			panic(method)
 		}
@@ -125,7 +190,7 @@ func (h *leaseHarness) fresh(t *testing.T, key string, ttl time.Duration) *pintl
 func (h *leaseHarness) restart() {
 	h.r.stop()
 	h.activation++
-	h.r = start(h.t, h.root, h.state, h.config, h.activation, "P1_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
+	h.r = start(h.t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL)
 }
 
 // Independent small reference model for the controlled three-operation histories.
@@ -196,7 +261,7 @@ func verifyLifecycle(t *testing.T, p *leaseJob, e lifecycleExpected) {
 		t.Fatal("invalid expected outcome")
 	}
 }
-func TestP1Deterministic(t *testing.T) {
+func TestLeaseDeterministic(t *testing.T) {
 	h := newLeaseHarness(t)
 	t.Run("status_response_variants", func(t *testing.T) {
 		const key = "status-variants"
@@ -293,45 +358,6 @@ func TestP1Deterministic(t *testing.T) {
 					assertSame(t, second.released.Replayed, false)
 				}
 			})
-		}
-	})
-	t.Run("rollback_every_lifecycle_write", func(t *testing.T) {
-		for _, method := range []string{"acquire", "renew", "release"} {
-			for _, kind := range []string{"sql", "error"} {
-				writes := 5
-				if method == "acquire" {
-					writes = 6
-				}
-				for n := 1; n <= writes; n++ {
-					t.Run(fmt.Sprintf("%s-%s-%d", method, kind, n), func(t *testing.T) {
-						key := fmt.Sprintf("rollback-%s-%s-%d", method, kind, n)
-						var a pintle.Lease
-						if method != "acquire" {
-							a = *h.fresh(t, key, time.Second)
-						}
-						p := h.queue(t, method, key, "operation", a, time.Second, 1050)
-						release(p.before, directive{Now: 1050, Fault: object{"kind": kind, "after_write": n}})
-						h.wait(t, p)
-						expectCode(t, p.err, connect.CodeUnavailable)
-						retry := h.do(t, method, key, "operation", a, time.Second, 1050)
-						if retry.err != nil {
-							t.Fatal(retry.err)
-						}
-						if method == "release" {
-							assertSame(t, retry.released.Replayed, false)
-							assertSame(t, retry.released.Revision, "2")
-						} else {
-							assertSame(t, retry.grant.Replayed, false)
-							assertSame(t, retry.grant.Receipt.FencingToken, "1")
-							want := "2"
-							if method == "acquire" {
-								want = "1"
-							}
-							assertSame(t, retry.grant.Receipt.Revision, want)
-						}
-					})
-				}
-			}
 		}
 	})
 	t.Run("unknown_acknowledgement_and_restart", func(t *testing.T) {

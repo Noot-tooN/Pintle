@@ -58,7 +58,7 @@ only fail stalled tests. Normal builds compile out controller access and alarm
 acceleration. No live Cloudflare tests or remote CI were run.
 
 Full `./bin/just test` completed successfully with exit code 0. The transcript
-is [p11-test-output.txt](p11-test-output.txt) (checkout path normalized). It records
+is p11-test-output.txt (archived in git history: `docs/p11-test-output.txt` at commit 12eb4ea) (checkout path normalized). It records
 24 native core tests, three SDK tests under `-race`, normal local integration in
 22.822s, and instrumented integration in 18.882s. P1.1 contributes 44 controlled
 runtime leaf scenarios; all prior suites remain included. The normal Wasm build

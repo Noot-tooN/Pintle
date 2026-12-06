@@ -47,7 +47,7 @@ The successful final run includes:
    integration package took 9.530 seconds; this is not a performance benchmark.
    `TestClientProcess` skips in the parent and runs in P0's 36 child processes.
 
-Bootstrap and full test output are in [p0b-test-output.txt](p0b-test-output.txt),
+Bootstrap and full test output are in p0b-test-output.txt (archived in git history: `docs/p0b-test-output.txt` at commit 12eb4ea),
 with only the absolute checkout path normalized. Bootstrap's npm audit reported
 zero vulnerabilities. Raw runtime logs and SQLite files remain under ignored
 `test-results/p0b-*` and `test-results/p0-*`. Test credentials are generated

@@ -56,7 +56,7 @@ func TestSingleflightRecovery(t *testing.T) {
 	restart := func() {
 		r.stop()
 		activation++
-		r = start(t, root, state, config, activation, "P2_ENABLED:true", "PINTLE_AUTH_MODE:static", enable)
+		r = start(t, root, state, config, activation, "PINTLE_AUTH_MODE:static", enable)
 	}
 	service := func() pintlev1connect.SingleflightServiceClient {
 		return pintlev1connect.NewSingleflightServiceClient(client, r.base)

@@ -19,7 +19,7 @@ func TestP2WithLeaseQueuedHandoffAndCancellation(t *testing.T) {
 			name = "cancel"
 		}
 		t.Run(name, func(t *testing.T) {
-			h := configuredSessionHarness(t, "P2_ENABLED:true")
+			h := newSessionHarness(t)
 			defer h.r.stop()
 			var now atomic.Uint64
 			now.Store(1000)

@@ -64,12 +64,6 @@ func start(t *testing.T, root, state, config string, activation int, variables .
 	for _, variable := range variables {
 		args = append(args, "--var", variable)
 	}
-	ready := false
-	for _, variable := range variables {
-		if variable == "P1_ENABLED:true" || variable == "P11_ENABLED:true" || variable == "P2_ENABLED:true" {
-			ready = true
-		}
-	}
 	cmd := exec.Command(filepath.Join(root, "bin/node"), args...)
 	cmd.Dir = root
 	// The startup banner otherwise checks npm when Wrangler's update cache expires.
@@ -100,7 +94,7 @@ func start(t *testing.T, root, state, config string, activation int, variables .
 		if err == nil {
 			io.Copy(io.Discard, res.Body)
 			res.Body.Close()
-			if (ready && res.StatusCode == 200) || (!ready && res.StatusCode == 404) {
+			if res.StatusCode == 200 {
 				return r
 			}
 		}

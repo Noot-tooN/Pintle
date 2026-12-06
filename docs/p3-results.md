@@ -39,7 +39,7 @@ Coordination algorithms still live entirely in the platform-independent Rust cor
 ./bin/just audit
 ```
 
-[Full test output](p3-test-output.txt) records the final full run, with checkout
+Full test output (archived in git history: `docs/p3-test-output.txt` at commit 12eb4ea) records the final full run, with checkout
 paths normalized. It includes Buf lint/breaking/generated-code checks, formatting,
 Clippy (normal and test-hooks Wasm), Go vet (normal and testhooks), native tests,
 actual release Wasm builds, generated Go Connect client/SDK integration under the

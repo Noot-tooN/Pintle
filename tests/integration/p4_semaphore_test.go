@@ -52,7 +52,7 @@ func queueSemaphore(t *testing.T, h *sessionHarness, r pintle.WaitRequest, now u
 	return h.do(t, now, semaphoreCall(r.Acquisition.Capacity, waitCall(r, false)))
 }
 func TestP4SemaphoreSchedules(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer func() { h.r.stop() }()
 	t.Run("all_three_contender_commit_orders", func(t *testing.T) {
 		orders := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
@@ -232,7 +232,7 @@ func TestP4SemaphoreSchedules(t *testing.T) {
 }
 
 func TestP4SemaphoreRollback(t *testing.T) {
-	h := configuredSessionHarness(t, "P2_ENABLED:true")
+	h := newSessionHarness(t)
 	defer func() { h.r.stop() }()
 	// Inject at every write until the first position beyond this transition.
 	// Both real SQLite constraint errors and Rust errors must roll back grant,
@@ -277,7 +277,7 @@ func TestP4SemaphoreRollback(t *testing.T) {
 
 func TestP4SemaphoreAlarmAndPrecision(t *testing.T) {
 	t.Run("durable_alarm_batch_after_restart", func(t *testing.T) {
-		h := configuredSessionHarness(t, "P2_ENABLED:true", "PINTLE_TEST_REAL_ALARM:true")
+		h := newSessionHarness(t, "PINTLE_TEST_REAL_ALARM:true")
 		defer func() { h.r.stop() }()
 		alarm := h.c.hold("alarm", "alarm_start")
 		s := openSemaphore(t, h, "alarm", 2)
@@ -294,7 +294,7 @@ func TestP4SemaphoreAlarmAndPrecision(t *testing.T) {
 		h.r.stop()
 		h.activation++
 		alarm = h.c.hold("alarm", "alarm_start")
-		h.r = start(t, h.root, h.state, h.config, h.activation, "P2_ENABLED:true", "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
+		h.r = start(t, h.root, h.state, h.config, h.activation, "PINTLE_TEST_SCHEDULER:"+h.c.server.URL, "PINTLE_TEST_REAL_ALARM:true")
 		arrived(t, alarm)
 		// Fail after the first grant has been written. The next alarm must
 		// observe both original permits and both pending intents, then grant both.
@@ -319,7 +319,7 @@ func TestP4SemaphoreAlarmAndPrecision(t *testing.T) {
 	})
 	for _, seed := range []uint64{(1 << 53) - 1, 1 << 53, (1 << 53) + 1, ^uint64(0)} {
 		t.Run(strconv.FormatUint(seed, 10), func(t *testing.T) {
-			h := configuredSessionHarness(t, "P2_ENABLED:true")
+			h := newSessionHarness(t)
 			defer func() { h.r.stop() }()
 			s := openSemaphore(t, h, "precision", 2)
 			h.r.stop()

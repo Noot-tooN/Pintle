@@ -10,7 +10,7 @@ Miniflare/workerd + SQLite + generated Go Connect client/SDK. No deployment,
 hosted credential provisioning, dependency installation, commit, or push.
 
 The final `./bin/just test` exited successfully (0). See the complete
-[p2-test-output.txt](p2-test-output.txt), with checkout paths normalized. It records
+p2-test-output.txt (archived in git history: `docs/p2-test-output.txt` at commit 12eb4ea), with checkout paths normalized. It records
 30 native core tests, three SDK tests under Go's race detector, normal local
 integration in 23.906s, and instrumented integration in 37.826s. The normal Wasm
 artifact was restored successfully at the end. CI configuration includes P2;

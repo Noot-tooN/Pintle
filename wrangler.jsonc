@@ -1,5 +1,5 @@
 {
-  "name": "pintle-p0-local",
+  "name": "pintle-local",
   "main": "crates/cloudflare/build/worker/shim.mjs",
   "compatibility_date": "2026-10-24",
   "workers_dev": false,
@@ -8,9 +8,10 @@
   "durable_objects": {
     "bindings": [{ "name": "AUTHORITIES", "class_name": "PintleAuthority" }]
   },
+  // Migration tags are permanent Durable Object history: never rename them.
   "migrations": [{ "tag": "p0-sqlite-v1", "new_sqlite_classes": ["PintleAuthority"] }]
-  // P1_ENABLED, P11_ENABLED, and P2_ENABLED are absent.
-  // Tests select one mode. P2 rejects mixing with P1/P1.1 regression modes.
+  // Locks and semaphores are always served. Singleflight requires
+  // PINTLE_SINGLEFLIGHT_ENABLED=true.
   // Protocol tests require ephemeral PINTLE_TEST_CREDENTIALS; no defaults.
   // Future staging: explicit PINTLE_AUTH_MODE=static + PINTLE_CREDENTIALS secret.
   // Optional PINTLE_METRICS=true emits sanitized events. See docs/deployment.md.

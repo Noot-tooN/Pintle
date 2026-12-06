@@ -47,7 +47,7 @@ oldest-result limit bound retained history. ACK and actual DO alarm cleanup are
 transactional. Acknowledged/expired attempts fail explicitly and cannot re-execute.
 The attempt identity includes resource/session/sequence, not request_id alone.
 Recovery ends at ACK or expiry; neither changes lease ownership or resets fences.
-The legacy P1 fixture remains capped and its existing receipts are not migrated.
+The legacy P1 fixture was later removed ([ADR-023](adr/ADR-023-retire-phase-modes.md)).
 Do not reset resource storage to recover capacity or fencing history.
 
 **P2 server-owned waiting passes locally.** [P2 results](p2-results.md) and

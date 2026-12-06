@@ -8,19 +8,21 @@ building a SaaS control plane before releasing the toolkit.
 P3 has local hardening, hosted smoke/lifecycle and bounded resilience/capacity
 evidence on Cloudflare Free; see [capacity results](staging-capacity-results.md),
 [hosted smoke results](staging-results.md) and the [isolated staging setup](staging.md).
-The local `wrangler.jsonc` disables public workers.dev and preview URLs and enables
-no service mode by default. The separate staging configuration enables static
-authentication, P2 mode and a staging workers.dev URL. Do not treat it as a
+The local `wrangler.jsonc` disables public workers.dev and preview URLs. Locks
+and semaphores are always served; singleflight is opt-in. The separate staging
+configuration enables static authentication, singleflight and a staging
+workers.dev URL. Do not treat it as a
 production deployment template with completed security/operations review.
 
 ## Artifact and configuration
 
 Run `./bin/just bootstrap`, `./bin/just test` and separately
 `./bin/just audit` using Hermit. The test suite restores a normal release
-Wasm artifact. A hosted artifact must omit `test-hooks`; never enable P1_ENABLED or P11_ENABLED alongside the current P2 service mode.
-Select `P2_ENABLED=true`, `PINTLE_AUTH_MODE=static`, and explicitly opt into
-`PINTLE_METRICS=true` if sanitized metrics are wanted. The local configuration
-enables no service flags; the staging configuration explicitly selects these values.
+Wasm artifact. A hosted artifact must omit `test-hooks`.
+Select `PINTLE_AUTH_MODE=static`, opt into `PINTLE_SINGLEFLIGHT_ENABLED=true` for
+the experimental singleflight service, and opt into `PINTLE_METRICS=true` if
+sanitized metrics are wanted. The staging configuration explicitly selects these
+values. An older `P2_ENABLED` variable is ignored ([ADR-023](adr/ADR-023-retire-phase-modes.md)).
 
 Provide the `PINTLE_CREDENTIALS` secret as a JSON array. Each entry has `token`,
 `tenant`, `subject`, `namespaces`, optional `not_before_ms`, and required

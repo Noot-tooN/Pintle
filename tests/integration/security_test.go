@@ -91,7 +91,7 @@ func TestSecurityP2PrincipalBoundaries(t *testing.T) {
 	}
 	assertSame(t, status.Acquired.State, pintle.Active)
 	assertSame(t, *status.Acquired.Current, lease)
-	code, _, _ := rawRPC(t, runtime.base, b, "POST", "/internal/p1/Renew", nil, map[string]string{"X-Pintle-Subject": "alice"})
+	code, _, _ := rawRPC(t, runtime.base, b, "POST", "/internal/mutex/Renew", nil, map[string]string{"X-Pintle-Subject": "alice"})
 	assertSame(t, code, 404)
 	release, err = ownerSession.NewRelease(lease)
 	if err != nil {
@@ -137,14 +137,14 @@ func TestSecurityConfigurationBoundaries(t *testing.T) {
 		if err = os.WriteFile(filepath.Join(filepath.Dir(state), ".dev.vars"), []byte("PINTLE_TEST_CREDENTIALS='"+string(data)+"'\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		r = start(t, root, state, config, 1, "P2_ENABLED:true")
+		r = start(t, root, state, config, 1)
 		defer r.stop()
 		_, err = sdk(t, r.base, credential, client).OpenSession(context.Background(), pintle.Resource{Namespace: "test", Key: "private"})
 		expectCode(t, err, connect.CodeUnavailable)
 		// The default still accepts properly configured static credentials.
 		r.stop()
 		writeStatic(t, state, []object{staticKey(credential, "tenant", "alice")})
-		r = start(t, root, state, config, 2, "P2_ENABLED:true")
+		r = start(t, root, state, config, 2)
 		defer r.stop()
 		if _, err = sdk(t, r.base, credential, client).OpenSession(context.Background(), pintle.Resource{Namespace: "test", Key: "private"}); err != nil {
 			t.Fatal(err)
