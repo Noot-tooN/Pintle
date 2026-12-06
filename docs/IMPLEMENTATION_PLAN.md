@@ -121,8 +121,10 @@ See [ADR-018](adr/ADR-018-oss-release-and-saas-boundaries.md).
   implementation. Generated clients exercise admission and result recovery across
   restarts. The managed Go cache-fill helper also exercises two processes
   sharing a destination across producer death and late publication.
-- Remaining helpers: cooldown; rate-limits/quotas; PostgreSQL fenced-transaction integration; additional language SDKs, in that order only if supported by user need and shared primitives.
-- Validate *true* portability using a native Rust + FDB/etcd backend; do not build a large generic backend framework for hypothetical capabilities.
+- New primitives wait for the correctness and portability work in P5–P9. Their
+  order afterwards is in [primitive priorities](#primitive-priorities-after-p9).
+- P9 validates *true* portability with a native Rust server and FoundationDB. Do
+  not build a large generic backend framework for hypothetical capabilities.
 
 The P4 rate-limit/quota primitives are coordination features for applications,
 distinct from enforcing SaaS customer plans. P4 development may proceed on the
@@ -130,6 +132,161 @@ recorded P3 evidence without publishing a release or commissioning an external
 security review. It does not depend on a SaaS control plane. PostgreSQL fencing
 would be an optional integration with an application's existing database, never
 a second coordination store or a requirement for using Pintle.
+
+## Correctness and portability track (P5–P10)
+
+**Status: PROPOSED sequence, 2026-12-06.** Pintle's differentiator is that its
+primitives are correct and that this is demonstrated, not asserted. P5–P8 make
+that evidence public and reusable. P9–P10 prove the core is not tied to
+Cloudflare. Order: P5, then P6 and P7 in parallel, then P8, then P9. P10 follows
+P9. New primitives wait until P8 is done.
+
+## P5 — One correctness report
+
+**Scope:** `docs/CORRECTNESS.md`, a single readable account of what Pintle
+guarantees, what it does not, and the evidence for each claim. It replaces
+phase-by-phase reading of `GUARANTEES.md` and the `*-results.md` files, which
+become a linked archive.
+
+- Number every property so later work can cite it. For example: **S1** at most
+  one active holder per lock; **S2** at most `capacity` active permits;
+  **F1** fencing tokens strictly increase across distinct grants and never reset;
+  **I1** retrying a request ID never produces a second grant; **W1** a pending
+  waiter is eventually granted, cancelled or expired; **C1** a clock regression
+  fails closed.
+- Label each property with its strongest evidence: **model-checked** (P6),
+  **tested locally**, **observed on staging** or **unverified**. Never upgrade a
+  label without the evidence.
+- State the non-guarantees just as clearly: a lease does not stop a paused worker,
+  fencing needs destination cooperation, NotFound does not rule out a later
+  commit, and there is no cross-resource atomicity.
+- List every operating limit (TTL range, waiters, permits, session slots,
+  singleflight payload and waiters) with its reason.
+
+**Acceptance:** a newcomer can answer "is X guaranteed, and how do we know?"
+from this one document. Each property links to the tests or models that support it.
+
+## P6 — Multi-actor model checking
+
+**Scope:** check whole-system interleavings with Stateright, using the real
+`pintle-core` transitions as the authority. The existing bounded explorations
+compare single transitions with hand-written models. They do not cover
+concurrent clients, lost replies, retries, session ACKs, expiry and alarms
+interleaving.
+
+- Actors: two or three clients and one authority running `pintle-core` over an
+  in-memory `Transaction`. The network may drop, duplicate and reorder messages.
+  Clients may crash and retry with the same prepared request. Model the clock as
+  explicit advance events, including a regression event.
+- Check the P5 safety properties as invariants (S1, S2, F1, I1, C1 and the
+  session and ACK properties). Check W1 as a liveness property under fair
+  scheduling.
+- Cover locks, semaphores and server-owned waiting first, then singleflight.
+- Hypothesis: Stateright can drive the synchronous core directly without
+  changing it. Smallest confirming test: one client and one authority for
+  `TryAcquire` with a lossy network, checking I1.
+
+**Acceptance:** a bounded configuration runs in CI and a deeper one runs nightly.
+Every counterexample found becomes a deterministic regression test. Record state
+counts and bounds in the P5 report. TLA+ is optional and later, as a readable
+protocol spec for outside reviewers. It is not a substitute for checking the
+real code.
+
+## P7 — Shared gateway and native server
+
+**Scope:** separate the platform-neutral request path from Cloudflare so another
+deployment can reuse it.
+
+- Move authentication, Connect unary handling, request validation, deadlines,
+  error mapping and resource routing from `crates/cloudflare` into
+  `crates/gateway`. The Cloudflare adapter keeps only Workers, Durable Object,
+  SQLite and alarm bindings.
+- Add `crates/server`, a native Rust binary that serves the same public protocol
+  over a pluggable store. Its first store is in-memory or local SQLite, for tests
+  and development only.
+- Decide what replaces Durable Object alarms in the native server: a scheduler
+  per process, a sweeper, or expiry checked when requests arrive. Record the
+  choice in an ADR.
+
+**Acceptance:** the existing Go SDK and generated-client tests pass unchanged
+against both the Cloudflare Worker and the native server. The native server runs
+the protocol tests without Wrangler.
+
+## P8 — Protocol conformance suite
+
+**Scope:** a language-neutral suite that proves an SDK, or a backend, handles
+the protocol correctly. It follows the pattern of Connect's own conformance
+project.
+
+- **Harness:** a fault-injecting proxy in front of a real Pintle server. It can
+  drop a reply after commit, delay or duplicate requests, return `unavailable`
+  and restart the server at named points.
+- **Scenarios:** data files (YAML or JSON) listing steps and the expected
+  observable outcomes. Cover lost replies, same-attempt retries, conflicting
+  payloads, session ACK windows, expiry, cancellation that returns a grant, and
+  fencing-token precision above 2^53. Every scenario cites its P5 property.
+- **SDK conformance:** each SDK supplies a small adapter program that reads
+  commands on stdin and reports results. The Go SDK is the first reference
+  adapter. Expect it to expose gaps in the Go SDK.
+- **Backend conformance:** run the same scenarios against the Cloudflare Worker
+  and the P7 native server, and later P9 and P10.
+
+**Acceptance:** the Go SDK and both backends pass. A documented guide lets a
+third party run the suite against a new SDK. A TypeScript SDK is the natural
+first consumer after P8.
+
+## P9 — FoundationDB backend
+
+**Scope:** the native server from P7 backed by FoundationDB. Design hypotheses
+are in [ADR-024](adr/ADR-024-foundationdb-backend.md) (PROPOSED). Confirm each
+with its smallest test before relying on it.
+
+- Each request is one FDB transaction. It reads the resource's whole key range,
+  runs the unchanged synchronous core transition against that in-memory copy,
+  and writes the buffered changes back. Reading the whole range makes any
+  concurrent change to the same resource a conflict.
+- Ambiguous commits (`commit_unknown_result`) are retried with the same request
+  identity. Request deduplication must turn that retry into a replay, never a
+  second grant.
+- Server-owned waiting wakes on FDB watches. Expiry and session cleanup use the
+  P7 replacement for alarms.
+- Time comes from the server clock plus the stored high-water mark, as today.
+  Clock behavior across several server processes needs its own analysis.
+
+**Acceptance:** the full P8 backend suite passes. Fault tests cover conflict
+retries, injected `commit_unknown_result`, server restarts and several server
+processes. Measure throughput and latency on one hot lock and on many cold keys,
+and record the hot-key limits honestly in the P5 report.
+
+## P10 — PostgreSQL backend (after P9)
+
+Most teams already run PostgreSQL, so it makes self-hosting practical for most
+users. It is a second coordination store, distinct from the PostgreSQL fencing
+integration in P4. Use `SERIALIZABLE` transactions or row locks per resource,
+and `LISTEN/NOTIFY` as wake-up hints only. Write an ADR first. Acceptance is the
+P8 backend suite. etcd and TiKV remain candidates only if users ask for them.
+
+## Primitive priorities after P9
+
+Before adding primitives, raise or justify the current limits: 16 waiters per
+lock and 16 waiters per singleflight key are low for real contention. Then, in
+order:
+
+1. **Leader election.** A lock with automatic renewal plus "observe the current
+   leader" with change notification. It is the smallest step from the existing
+   lock and the most common real use of distributed locks: scheduled-job
+   singletons, controllers and schedulers.
+2. **Rate limiting.** The most requested coordination primitive. A GCRA
+   (token-bucket variant) per key fits the authority model. Design for hot keys
+   explicitly, because a busy limiter key conflicts constantly on optimistic
+   stores such as FDB.
+3. **Idempotency keys.** A durable "this operation already ran, here is its
+   result" record for webhooks and payments. It reuses the existing receipt and
+   deduplication engine.
+4. **On demand only:** countdown latches and barriers, weighted semaphores and
+   cooldowns.
+
+Queues and workflow orchestration stay out of scope, as `PROJECT_SPEC.md` states.
 
 ## Decisions needing targeted ADR or experiment
 
@@ -140,6 +297,8 @@ a second coordination store or a requirement for using Pintle.
 - Cancellation after committed grant; status lookup and clean-up protocol.
 - Connect on Wasm vs fallback; wire error model and authentication.
 - Snapshot/restore, authoritative handoff and fencing epoch safety (no support promised in v0.1).
+- Native-server replacement for Durable Object alarms (P7).
+- FoundationDB transaction mapping, waiting, expiry and clock ([ADR-024](adr/ADR-024-foundationdb-backend.md), P9).
 
 ### P3 local test consolidation
 
