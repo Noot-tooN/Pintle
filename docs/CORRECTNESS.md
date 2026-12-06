@@ -24,8 +24,11 @@ snapshot restore, migration or manual edit of authority storage. See
 
 "Local" evidence comes from the Cloudflare Worker unless a row says otherwise.
 The native server ([ADR-025](adr/ADR-025-native-server-timers.md)) runs the same
-core and passes the protocol, lease, session, security and SDK suites listed
-there. It is a development and test backend, not a deployment target.
+core and passes the protocol, lease, session, security, SDK and singleflight
+suites, and all 23 instrumented fault-injection suites against its `test-hooks`
+build, as listed there. It is a development and test backend, not a deployment
+target, so its results add a second implementation of the same evidence rather
+than a new evidence label.
 
 ## Summary by primitive
 

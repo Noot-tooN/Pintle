@@ -144,6 +144,10 @@ path reads or rewrites the server's JSON state files offline, so no assertion is
 skipped. `TestDefaultBuildIgnoresTestController` still runs against the normal
 build and proves it ignores the controller.
 
+On 2026-12-06 the full `./bin/just test` passed on top of `8683714`, with
+`test-native-hardening` as its own stage: Worker runtime 107 s, native 88 s,
+native instrumented 47 s, Worker instrumented 249 s.
+
 `./bin/just test-native` runs 18 integration suites against the native server
 with the race detector: `TestProtocol`, `TestLeaseSDK`, `TestSessionSDK`,
 `TestP2SDK`, `TestDefaultBuildIgnoresTestController`,
