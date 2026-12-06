@@ -1,0 +1,21 @@
+[package]
+name = "pintle-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pintle-server"
+path = "src/main.rs"
+
+[dependencies]
+pintle-core = { path = "../core" }
+pintle-gateway = { path = "../gateway" }
+serde_json.workspace = true
+bytes = "=1.12.1"
+getrandom = "=0.3.4"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

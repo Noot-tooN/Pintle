@@ -69,7 +69,7 @@ check-core:
 # Check all formatting, schema/codegen, Rust lints and Go vet, including test hooks.
 check: check-proto check-core staging-check
     ./bin/just --fmt --check
-    ./bin/cargo clippy --locked -p pintle-protocol -p pintle-proto-gen --all-targets -- -D warnings
+    ./bin/cargo clippy --locked -p pintle-protocol -p pintle-proto-gen -p pintle-server --all-targets -- -D warnings
     ./bin/cargo clippy --locked -p pintle-cloudflare --target wasm32-unknown-unknown -- -D warnings
     ./bin/cargo clippy --locked -p pintle-cloudflare --target wasm32-unknown-unknown --features test-hooks -- -D warnings
     ./bin/go vet ./sdk/go/... ./examples/... ./tools/proto-compat ./tests/integration ./tests/hosted
@@ -77,7 +77,7 @@ check: check-proto check-core staging-check
 
 # Run native Rust core/auth tests; optionally select a test-name substring.
 test-core filter='':
-    ./bin/cargo test --locked -p pintle-core -p pintle-auth -p pintle-gateway "$1" -- --nocapture
+    ./bin/cargo test --locked -p pintle-core -p pintle-auth -p pintle-gateway -p pintle-server "$1" -- --nocapture
 
 # Run Go SDK and hosted-runner guard tests with the race detector; optional regexp.
 test-sdk filter='.*':
@@ -87,6 +87,11 @@ test-sdk filter='.*':
 test-runtime filter='.*':
     ./bin/just build
     ./bin/go test -race -count=1 -timeout=3m -v ./tests/integration -run "$1"
+
+# Build the native server and run the portable integration suites against it.
+test-native filter='^(TestProtocol|TestLeaseSDK|TestSessionSDK|TestP2SDK|TestDefaultBuildIgnoresTestController|TestSecurity.*|TestP3StaticAuthAndTransport|TestP3StaticConfigurationFailsClosed|TestSDKWithLease|TestSDKExamples|TestHostedSuiteLocally|TestHostedLifecycleLocally|TestHostedCapacityLocally)$':
+    ./bin/cargo build --locked -p pintle-server
+    PINTLE_TEST_TARGET=native ./bin/go test -race -count=1 -timeout=3m -v ./tests/integration -run "$1"
 
 # Run controlled-clock/fault tests; always restore normal Wasm, including on failure.
 test-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministic|TestSessionDeterministic|TestP2|TestP3CredentialTimeBoundaries|TestP4|TestSingleflightStorage|TestSingleflightCacheFillProcesses':
@@ -112,6 +117,7 @@ test:
     ./bin/just test-core
     ./bin/just test-sdk
     ./bin/just test-runtime
+    ./bin/just test-native
     ./bin/just test-hardening
 
 # Build the actual example as a consumer outside the repository's Go module.

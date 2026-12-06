@@ -52,6 +52,19 @@ P2 adds `core/src/session/waiting.rs` for queue policy and shared grant driving,
 `wait.go` for prepared intents, bounded transport resumption, and cancellation.
 Authoritative queue state remains in the existing session records.
 
+## P7 additions
+
+`crates/gateway` is the platform-neutral request path: Connect transport checks,
+authentication, routing and authority naming, Protobuf decoding and encoding,
+error mapping, and the synchronous steps inside each authority transaction.
+`crates/cloudflare` keeps only Workers, Durable Object, SQLite, alarm and
+`transactionSync` wiring. `crates/server` is a native development server over
+the gateway: one serialized authority per resource, optional JSON-file
+persistence and timers in place of alarms
+([ADR-025](adr/ADR-025-native-server-timers.md)).
+`tests/integration/native_test.go` lets the integration suites target it with
+`PINTLE_TEST_TARGET=native`.
+
 ## P3 additions
 
 `crates/auth` contains bounded static credential validation without Cloudflare imports.
