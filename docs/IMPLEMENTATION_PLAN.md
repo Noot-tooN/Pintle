@@ -190,6 +190,17 @@ interleaving.
   changing it. Smallest confirming test: one client and one authority for
   `TryAcquire` with a lossy network, checking I1.
 
+Implemented 2026-12-06 in `crates/model`: L1, L2, F1, F3, R1, R2, SE1, SE2, C1,
+W1, W3, W5 and SM1 hold against the real core in five bounded runs (about 30
+seconds, part of `./bin/just test`). Each property catches a deliberately broken
+variant, and each run reaches the situations it claims to cover. One finding,
+[P6-1](CORRECTNESS.md#p6-1-an-acknowledgement-racing-a-queue-grant-discards-the-grant),
+is reproduced and left open for a core decision. Bounds, state counts and gaps
+are in [CORRECTNESS.md](CORRECTNESS.md#p6-model-checking). Four nightly runs
+(`./bin/just test-model-deep`, 5.7M to 24.7M states, under 8 minutes and 10 GB
+each) combine the fault budgets and add Renew; all pass. Singleflight, session
+expiry and capacity, and multi-waiter FIFO order remain unmodelled.
+
 **Acceptance:** a bounded configuration runs in CI and a deeper one runs nightly.
 Every counterexample found becomes a deterministic regression test. Record state
 counts and bounds in the P5 report. TLA+ is optional and later, as a readable

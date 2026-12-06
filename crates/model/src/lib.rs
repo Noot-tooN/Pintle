@@ -132,8 +132,10 @@ impl Config {
         self.early_acks = u8::from(self.scenario == Scenario::Wait);
         self
     }
-    /// Combined fault budgets for nightly runs: every fault the bounded runs
-    /// split apart, enabled together.
+    /// Combined fault budgets for nightly runs: the faults the bounded runs
+    /// split apart, enabled together. The lock run leaves clock regression to
+    /// the bounded lock run; with regression added it did not finish within
+    /// 300 million states.
     pub fn deep(scenario: Scenario) -> Self {
         let mut c = Self::bounded(scenario);
         c.duplicates = 1;
@@ -141,6 +143,7 @@ impl Config {
             Scenario::Lock => {
                 c.ack = true;
                 c.early_acks = 1;
+                c.regressions = 0;
             }
             Scenario::Wait => c.early_acks = 1,
             Scenario::Single | Scenario::Semaphore => {}

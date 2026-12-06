@@ -14,7 +14,7 @@ is known. A property is only as strong as the evidence listed for it.
 | Label | Meaning |
 | --- | --- |
 | **Model** | A bounded native Rust exploration checks one authority's transitions against an independent model, for every event sequence up to a fixed depth. No concurrent clients or network. |
-| **Multi-actor** | Checked by the P6 model of clients, a lossy network and the real core. *No property has this label yet.* |
+| **Multi-actor** | Checked by the P6 Stateright model: two or three clients, an unordered network that drops and duplicates, clock advances and a regression, all around the unchanged core. Exhaustive within the bounds in [P6 model checking](#p6-model-checking), not beyond them. |
 | **Local** | Exercised against the compiled Wasm Worker on local workerd and SQLite, including controlled interleavings, injected faults and process restarts. |
 | **Staging** | Observed on Cloudflare staging in a bounded scenario. One origin and small load. Not general hosted availability. |
 | **Unverified** | Intended but not established by any test, or depends on a platform behavior Pintle has not tested. |
@@ -27,17 +27,17 @@ snapshot restore, migration or manual edit of authority storage. See
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **L1** | At most one unexpired lease exists per lock at any authority time. | Model ([lease](../crates/core/tests/lease.rs), [waiting](../crates/core/tests/waiting.rs)); Local (`TestMutexSchedules`, `TestLeaseDeterministic`, `TestLeaseSDK`, `TestProtocol`); Staging (concurrent acquisitions, [results](staging-results.md)) | I1 |
-| **L2** | Only the current holder can renew or release: the request must come from the same authenticated subject and carry the lease capability, compared in constant time. A former holder cannot affect a successor. | Model; Local (`TestLeaseSDK`, `TestLeaseDeterministic`); Staging (stale owner) | I4 |
+| **L1** | At most one unexpired lease exists per lock at any authority time. | Multi-actor ([P6](#p6-model-checking)); Model ([lease](../crates/core/tests/lease.rs), [waiting](../crates/core/tests/waiting.rs)); Local (`TestMutexSchedules`, `TestLeaseDeterministic`, `TestLeaseSDK`, `TestProtocol`); Staging (concurrent acquisitions, [results](staging-results.md)) | I1 |
+| **L2** | Only the current holder can renew or release: the request must come from the same authenticated subject and carry the lease capability, compared in constant time. A former holder cannot affect a successor. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestLeaseSDK`, `TestLeaseDeterministic`); Staging (stale owner) | I4 |
 | **L3** | A lease is expired at exactly its expiry time. Renewal never shortens expiry. | Model; Local (`TestLeaseDeterministic` expiry edges) | |
 
 ## Fencing
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **F1** | Each distinct grant on a resource receives a fencing token strictly greater than every earlier grant's. Release, expiry and authority restarts never reset it. | Model; Local (`TestMutexStorage`, `TestLeaseDeterministic`); Staging (increasing fences across redeploy, [lifecycle](staging-lifecycle-results.md)) | I2 |
+| **F1** | Each distinct grant on a resource receives a fencing token strictly greater than every earlier grant's. Release, expiry and authority restarts never reset it. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestMutexStorage`, `TestLeaseDeterministic`); Staging (increasing fences across redeploy, [lifecycle](staging-lifecycle-results.md)) | I2 |
 | **F2** | Tokens are exact unsigned 64-bit integers carried as canonical decimal strings, including above 2^53. Counters never wrap. Exhaustion fails with `resource_exhausted` and changes nothing. | Native unit test; Local (`TestMutexStorage` lossless counters and exhaustion) | I10 |
-| **F3** | A semaphore permit's token is unique across the resource and increases within its slot. A newer token in one slot does not invalidate another slot's active permit. | Model ([semaphore](../crates/core/tests/semaphore.rs)); Local (`TestP4SemaphoreSchedules`, `TestDownstreamPostgresFencing`) | |
+| **F3** | A semaphore permit's token is unique across the resource and increases within its slot. A newer token in one slot does not invalidate another slot's active permit. | Multi-actor ([P6](#p6-model-checking)) for uniqueness and per-slot increase; Model ([semaphore](../crates/core/tests/semaphore.rs)); Local (`TestP4SemaphoreSchedules`, `TestDownstreamPostgresFencing`) | |
 
 ## Atomicity and durability
 
@@ -51,8 +51,8 @@ snapshot restore, migration or manual edit of authority storage. See
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **R1** | Retrying the same prepared attempt never produces a second grant or a second fence increment. It returns the original outcome. | Model ([session](../crates/core/tests/session.rs)); Local (`TestLeaseSDK`, `TestSessionSDK`, `TestProtocol`, `TestMutexSchedules`); Staging (duplicate winner retries) | I3 |
-| **R2** | Reusing an attempt with different parameters fails with `already_exists` and changes nothing. | Local (`TestProtocol`, `TestSessionSDK`); Staging (payload conflict) | |
+| **R1** | Retrying the same prepared attempt never produces a second grant or a second fence increment. It returns the original outcome. | Multi-actor ([P6](#p6-model-checking)); Model ([session](../crates/core/tests/session.rs)); Local (`TestLeaseSDK`, `TestSessionSDK`, `TestProtocol`, `TestMutexSchedules`); Staging (duplicate winner retries) | I3 |
+| **R2** | Reusing an attempt with different parameters fails with `already_exists` and changes nothing. | Multi-actor ([P6](#p6-model-checking)) (at most one parameter set takes effect); Local (`TestProtocol`, `TestSessionSDK`); Staging (payload conflict) | |
 | **R3** | After a timeout or lost reply, the client can learn the outcome by status or same-attempt replay, as long as the attempt is still in its recovery window. | Local (`TestLeaseDeterministic`, `TestP2UnknownCommit`, `TestProtocol`); Staging (committed reply discarded, delayed renewal reply, [capacity](staging-capacity-results.md)) | I7 |
 | **R4** | Every lease request carries a session attempt. A request without one is `invalid_argument` and executes nothing. | Local (`TestProtocol`, `TestLeaseSDK`) | |
 
@@ -60,25 +60,25 @@ snapshot restore, migration or manual edit of authority storage. See
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **SE1** | An attempt that was acknowledged, or whose session expired, never executes again. It fails explicitly. | Model; Local (`TestSessionDeterministic`, `TestSessionSDK`) | |
-| **SE2** | Acknowledgement cannot skip an unexecuted or still-pending sequence, and never releases ownership. | Model; Local (`TestSessionDeterministic`) | |
+| **SE1** | An attempt that was acknowledged, or whose session expired, never executes again. It fails explicitly. | Multi-actor ([P6](#p6-model-checking)) for acknowledged attempts (no session expires within the bounds); Model; Local (`TestSessionDeterministic`, `TestSessionSDK`) | |
+| **SE2** | Acknowledgement cannot skip an unexecuted or still-pending sequence, and never releases ownership. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestSessionDeterministic`). The core judges "pending" after driving the queue in the same transaction; see finding [P6-1](#p6-1-an-acknowledgement-racing-a-queue-grant-discards-the-grant). | |
 | **SE3** | Session capacity always leaves room for the current owner to release. One of 16 session slots and the last of 32 window positions are reserved for that. | Model; Local (`TestSessionDeterministic`); Staging (session limit and release reservation) | I10 |
 
 ## Waiting
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **W1** | No lost wake-up: a waiter registered against a state that changes concurrently is still considered for the next grant. | Model ([waiting](../crates/core/tests/waiting.rs)); Local (`TestP2Deterministic`, `TestMutexSchedules`) | I6 |
+| **W1** | No lost wake-up: a waiter registered against a state that changes concurrently is still considered for the next grant. | Multi-actor ([P6](#p6-model-checking)): no transaction ends with an eligible waiter on a free slot, and while one exists the adapter's alarm is due; Model ([waiting](../crates/core/tests/waiting.rs)); Local (`TestP2Deterministic`, `TestMutexSchedules`) | I6 |
 | **W2** | Waiters are granted in FIFO order, and `TryAcquire` cannot take a slot ahead of an eligible waiter. | Model (two-waiter); Local (`TestP2Deterministic`, `TestP4SemaphoreSchedules`) | |
-| **W3** | Cancellation and grant are atomic with respect to each other. Cancelling either prevents the grant or returns the grant that already committed. It never releases a grant. | Model; Local (`TestP2Deterministic`, `TestP2WithLeaseQueuedHandoffAndCancellation`); Staging (pending cancellation) | |
+| **W3** | Cancellation and grant are atomic with respect to each other. Cancelling either prevents the grant or returns the grant that already committed. It never releases a grant. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestP2Deterministic`, `TestP2WithLeaseQueuedHandoffAndCancellation`); Staging (pending cancellation) | |
 | **W4** | A pending wait survives the client disconnecting. Resuming the same attempt continues the same intent rather than queueing again. | Local (`TestP2DuplicateAndDisconnect`, `TestP2SDKResumesSameIntent`, `TestP2TwoProcesses`); Staging (disconnect after admission) | |
-| **W5** | Every pending waiter is eventually granted, cancelled or expired, without further client requests. | Local (real alarms in `TestP2Alarm`); Staging (alarm-only handoff, observed). No time bound is claimed: Unverified as a bounded guarantee. | I6 |
+| **W5** | Every pending waiter is eventually granted, cancelled or expired, without further client requests. | Multi-actor ([P6](#p6-model-checking)): alarms alone resolve everything due within the horizon; Local (real alarms in `TestP2Alarm`); Staging (alarm-only handoff, observed). No time bound is claimed: Unverified as a bounded guarantee. | I6 |
 
 ## Semaphores
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **SM1** | At most `capacity` unexpired permits exist, with at most one holder per slot. | Model (exhaustive admission and time); Local (`TestP4SemaphoreSchedules`, `TestP4SemaphoreAlarmAndPrecision`) | |
+| **SM1** | At most `capacity` unexpired permits exist, with at most one holder per slot. | Multi-actor ([P6](#p6-model-checking)); Model (exhaustive admission and time); Local (`TestP4SemaphoreSchedules`, `TestP4SemaphoreAlarmAndPrecision`) | |
 | **SM2** | The first successful grant fixes capacity. Later acquisitions with a different capacity fail and change nothing. | Model; Local (`TestP4SemaphoreSchedules`) | |
 | **SM3** | L2, L3, F1, A1, R1–R4, SE1–SE3 and W1–W5 hold for semaphores as for locks. | Local only. **No hosted semaphore test exists:** Staging evidence for locks does not transfer. | |
 
@@ -94,7 +94,7 @@ snapshot restore, migration or manual edit of authority storage. See
 
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
-| **C1** | Authority time below the stored high-water mark fails closed with `unavailable` and changes nothing. It never resurrects an expired lease. | Model ([lease](../crates/core/tests/lease.rs), [session](../crates/core/tests/session.rs), [waiting](../crates/core/tests/waiting.rs)); native singleflight unit test; Local (`TestLeaseDeterministic` clock regression across restart) | |
+| **C1** | Authority time below the stored high-water mark fails closed with `unavailable` and changes nothing. It never resurrects an expired lease. | Multi-actor ([P6](#p6-model-checking)), for requests and alarms; Model ([lease](../crates/core/tests/lease.rs), [session](../crates/core/tests/session.rs), [waiting](../crates/core/tests/waiting.rs)); native singleflight unit test; Local (`TestLeaseDeterministic` clock regression across restart) | |
 | **C2** | Authority time tracks real elapsed time within a known bound. | Unverified: Pintle uses the platform clock and claims no bound | |
 
 ## Isolation and limits
@@ -143,8 +143,95 @@ snapshot restore, migration or manual edit of authority storage. See
 The 16-waiter limits are low for real contention. Raise or justify them before
 adding primitives ([plan](IMPLEMENTATION_PLAN.md#primitive-priorities-after-p9)).
 
-## Targets for P6
+## P6 model checking
 
-The multi-actor model should check, in order: L1, F1, R1, R2, SE1, SE2, C1 and
-W3 as safety invariants, then W1 and W5 as liveness under fair scheduling, then
-SM1 and F3 for semaphores, then SF1 to SF3.
+[`crates/model`](../crates/model/src/lib.rs) checks the request path with
+[Stateright](https://crates.io/crates/stateright) 0.31.0. The authority is the
+unchanged `pintle-core`: each delivered request runs
+`waiting::apply_with_tokens` on a copy of the resource's records, committed on
+success and discarded on error, as the adapter's `transactionSync` does. Alarms
+run `waiting::drive_with_tokens` whenever `waiting::next_wakeup`, the adapter's
+scheduler, says one is due. Properties are judged from records parsed before and
+after each transaction and from what clients receive, not from the core's own
+replay flags.
+
+Around the core the model has clients that prepare each attempt once and resend
+it unchanged, an unordered network that can drop any message and duplicate a
+request, and a platform clock that advances in 100 ms steps and can regress
+once. A duplicated request delivered late stands for a timeout or crash
+followed by a retry of the same attempt. Search is breadth first and exhaustive
+within these bounds:
+
+| Run | Clients and program | Faults | Horizon | States | Time |
+| --- | --- | --- | --- | --- | --- |
+| Lock | 2: TryAcquire, Release; one conflicting resend | 1 drop, 1 duplicate, 1 regression | 200 ms, TTL 100 ms | 761,115 | ~6 s |
+| Lock, acknowledging | 2: TryAcquire, Release, acknowledge | 1 drop, 1 duplicate | 200 ms | 990,229 | ~8 s |
+| Wait | holder and server-owned waiter; one cancellation | 1 drop, 1 duplicate, 1 regression | 300 ms, wait 300 ms | 868,821 | ~6 s |
+| Wait, acknowledging | waiter acknowledges its pending wait early | 1 drop, 1 duplicate | 300 ms | 509,071 | ~4 s |
+| Semaphore | 3 sharing capacity 2: AcquirePermit, Release | 1 drop, 1 regression | 200 ms | 471,372 | ~5 s |
+
+`./bin/just test-model` runs these, plus the checks below, in about 30 seconds,
+and is part of `./bin/just test`. `./bin/just test-model-deep` combines the fault
+budgets and adds Renew; see [nightly runs](#nightly-runs).
+
+**Checks are not vacuous.** Each run must also reach named situations: a
+handoff to a second client, a replayed reply, a conflicting resend, a rejected
+clock regression, an acknowledged attempt replayed and refused, an early
+acknowledgement refused and one accepted, a cancellation before and after the
+grant, an alarm-driven grant, an expired wait and a full semaphore. And each
+property has a deliberately broken variant, outside the core, that the checker
+must catch:
+
+| Property | Broken variant | Counterexample |
+| --- | --- | --- |
+| L1 | One node's clock runs 300 ms fast | 7 steps |
+| L2 | The adapter clears any owner after a Release | 10 steps |
+| F1 | Owner and fence restored from an empty snapshot after a release | 7 steps |
+| R1 | Session receipts are not persisted | 7 steps (10 with one client) |
+| R2 | The SDK sends a retry as a new attempt | 6 steps |
+| SE1 | An acknowledgement reports success but its write is lost | 11 steps |
+| SE2 | The adapter releases ownership on acknowledgement | 7 steps |
+| C1 | The adapter raises regressed time to the stored mark | 6 steps |
+| W3 | The adapter drops the cancel flag | 7 steps |
+| W1, W5 | Alarms scheduled from session expiry only | 7 and 11 steps |
+| SM1, F3 | A client routed to a second authority for the same semaphore | 7 steps |
+
+**Not covered.** One resource and one authority (except the split-brain
+variant). Sessions are opened before the run and none expires within the
+horizon, so session expiry and capacity (SE3) are not modelled. One waiter, so
+FIFO order (W2) is not. The adapter's eight-second unary hold is modelled as an
+immediate Pending reply followed by a resend of the same attempt. Lease
+capabilities are derived from the stored fence rather than random. Renew is only
+in the nightly run. Singleflight is not modelled.
+
+### P6-1: an acknowledgement racing a queue grant discards the grant
+
+`waiting::apply_with_tokens` drives the queue before it applies an
+acknowledgement. When a waiter acknowledges its still-pending attempt at the
+moment the holder's lease expires, one transaction grants that waiter the lock
+and then trims the grant from its session. The client never received the grant,
+every later status query returns `Acknowledged`, and the lock stays held until
+the lease expires. There is no double grant and fences stay monotonic. Only a
+client that acknowledges an outcome it has not consumed, which the SDK contract
+forbids, can reach it. [`findings.rs`](../crates/model/tests/findings.rs)
+reproduces it deterministically; its ignored test fails until the core either
+refuses such an acknowledgement or keeps the grant recoverable.
+
+### Nightly runs
+
+`./bin/just test-model-deep` enables the faults that the bounded runs split
+apart. Measured 2026-12-06 on an 18 GB laptop; every run below is exhaustive
+and found no violation.
+
+| Run | Adds to the bounded run | States | Time | Peak memory |
+| --- | --- | --- | --- | --- |
+| Lock | duplicate, acknowledgements, early acknowledgement | 22,518,558 | 7.3 min | 8.4 GB |
+| Renewing lock | Renew before Release, TTL 200 ms, 300 ms horizon | 5,690,812 | 48 s | 5.2 GB |
+| Wait | early acknowledgement with cancellation and regression | 24,731,417 | 6.4 min | 9.4 GB |
+| Semaphore | duplicate | 10,025,799 | 2.1 min | 9.8 GB |
+
+A lock run with every fault at once (duplicate, acknowledgements, early
+acknowledgement and clock regression) did not finish: it stopped at a
+300-million-state cap after 98 minutes, having explored 75,258,452 states to
+depth 23 without a violation. That partial run is not exhaustive and is not
+counted as evidence.
