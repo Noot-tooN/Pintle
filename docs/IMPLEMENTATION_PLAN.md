@@ -194,8 +194,9 @@ Implemented 2026-12-06 in `crates/model`: L1, L2, F1, F3, R1, R2, SE1, SE2, C1,
 W1, W3, W5 and SM1 hold against the real core in five bounded runs (about 30
 seconds, part of `./bin/just test`). Each property catches a deliberately broken
 variant, and each run reaches the situations it claims to cover. One finding,
-[P6-1](CORRECTNESS.md#p6-1-an-acknowledgement-racing-a-queue-grant-discards-the-grant),
-is reproduced and left open for a core decision. Bounds, state counts and gaps
+[P6-1](CORRECTNESS.md#p6-1-an-acknowledgement-racing-a-queue-grant-discarded-the-grant-fixed),
+was reproduced and then fixed in the core: an acknowledgement covering a
+still-pending wait is now refused after the queue drive. Bounds, state counts and gaps
 are in [CORRECTNESS.md](CORRECTNESS.md#p6-model-checking). Four nightly runs
 (`./bin/just test-model-deep`, 5.7M to 24.7M states, under 8 minutes and 10 GB
 each) combine the fault budgets and add Renew; all pass. Singleflight, session

@@ -127,6 +127,30 @@ pub fn drive_with_tokens(
     }
     Ok(None)
 }
+/// Whether acknowledging `through` would cover a wait that is still pending
+/// before this transaction drives the queue. Missing, expired or foreign
+/// sessions are left to the normal path, which reports them explicitly.
+fn acknowledges_pending(
+    tx: &impl Transaction,
+    subject: &str,
+    id: &str,
+    through: u64,
+    now: u64,
+) -> Result<bool, String> {
+    let Some((_, s)) = find(tx, id)? else {
+        return Ok(false);
+    };
+    if s.subject != subject || now >= s.info.expires_at_ms || through <= s.info.acknowledged {
+        return Ok(false);
+    }
+    Ok(s.entries
+        .range(s.info.acknowledged + 1..=through)
+        .any(|(_, c)| {
+            c.waiting
+                .as_ref()
+                .is_some_and(|w| w.state == State::Pending)
+        }))
+}
 fn capacity_mismatch(command: &Command, configured: Option<u32>) -> bool {
     matches!(command, Command::AcquirePermit { capacity, .. } if configured.is_some_and(|n| n != *capacity))
 }
@@ -327,10 +351,30 @@ pub fn apply_with_tokens(
     tokens: &mut dyn FnMut() -> Result<String, String>,
 ) -> Result<Output, String> {
     let acquisition = matches!(action, Action::Acquire { .. });
-    if !matches!(action, Action::Acquire { cancel: true, .. })
+    let cancellation = matches!(action, Action::Acquire { cancel: true, .. });
+    // Acknowledgements are judged against the state the client could have seen.
+    // The queue drive below may complete a wait in this same transaction, and an
+    // acknowledgement must never cover a grant the client has not received (P6-1).
+    let acknowledged = match &action {
+        Action::Open => None,
+        Action::Acknowledge { id, through } => Some((*id, *through)),
+        Action::Execute { frame, .. } | Action::Acquire { frame, .. } => {
+            Some((frame.session_id.as_str(), frame.acknowledged))
+        }
+    };
+    let refuse = match acknowledged {
+        Some((id, through)) => acknowledges_pending(tx, subject, id, through, now)?,
+        None => false,
+    };
+    if (!cancellation || refuse)
         && let Some(r) = drive_with_tokens(tx, now, tokens)?
     {
         return reject(r);
+    }
+    // Refuse after driving, so the queue still progresses and the waiter can
+    // recover any grant made here by status or by resending the same attempt.
+    if refuse {
+        return reject(Rejection::InvalidArgument);
     }
     let result = match action {
         Action::Open => open(tx, subject, now)?,

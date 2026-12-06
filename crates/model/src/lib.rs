@@ -767,9 +767,9 @@ impl PintleModel {
                         s.ghost.violations.insert("SE2");
                     }
                     Some(false) if at_send.get(&n) == Some(&true) => {
-                        // Finding: the same transaction granted this waiter and
+                        // P6-1: the same transaction granted this waiter and
                         // then discarded the grant the client never received.
-                        s.ghost.events.insert("ack-discarded-unseen-grant");
+                        s.ghost.violations.insert("SE2");
                     }
                     Some(false) => {}
                 }
@@ -1218,9 +1218,6 @@ impl Model for PintleModel {
             }),
             Property::sometimes("reach:early-ack-accepted", |_, s: &State| {
                 s.ghost.events.contains("early-ack-accepted")
-            }),
-            Property::sometimes("reach:ack-discarded-unseen-grant", |_, s: &State| {
-                s.ghost.events.contains("ack-discarded-unseen-grant")
             }),
             Property::sometimes("reach:cancelled", |_, s: &State| {
                 s.ghost.events.contains("cancelled")

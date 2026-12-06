@@ -1,7 +1,7 @@
 //! Deterministic reproductions of behaviors the P6 model found in the real
 //! core. These call `pintle-core` directly, as the adapter does.
 //!
-//! P6-1: an acknowledgement that races a queue grant discards that grant.
+//! P6-1 (fixed): an acknowledgement that raced a queue grant discarded that grant.
 //! `waiting::apply_with_tokens` drives the FIFO queue before acknowledging. A
 //! waiter that acknowledges its still-pending attempt, arriving just as the
 //! holder's lease expires, is granted the lock and has the grant trimmed from
@@ -114,14 +114,15 @@ fn race() -> (Mem, String, Frame, Output) {
     (store, bob, wait, ack)
 }
 
-/// The current behavior: the acknowledgement is accepted, bob holds the lock,
-/// and bob's grant can no longer be recovered.
+/// The acknowledgement is refused: it would cover a wait that was still pending
+/// when the client sent it. Bob then recovers the grant he never saw.
 #[test]
-fn p6_1_ack_racing_queue_grant_discards_unseen_grant() {
+fn p6_1_ack_racing_queue_grant_is_refused_and_grant_recoverable() {
     let (mut store, _, wait, ack) = race();
-    assert!(matches!(ack, Output::Session(_)), "{ack:?}");
-    let owner = store.get("owner").unwrap().unwrap();
-    assert!(owner.contains("\"acquisition_id\":\"bob-1\""), "{owner}");
+    assert!(
+        matches!(&ack, Output::Rejected(r) if format!("{r:?}") == "InvalidArgument"),
+        "{ack:?}"
+    );
     let status = apply(
         &mut store,
         "bob",
@@ -132,20 +133,8 @@ fn p6_1_ack_racing_queue_grant_discards_unseen_grant() {
         1_100,
         4,
     );
-    assert!(
-        matches!(&status, Output::Rejected(r) if format!("{r:?}") == "Acknowledged"),
-        "{status:?}"
-    );
-}
-
-/// The desired behavior: an acknowledgement must not cover an outcome that did
-/// not exist when the client sent it. Fails until P6-1 is resolved.
-#[test]
-#[ignore = "P6-1: acknowledgement racing a queue grant discards the grant"]
-fn p6_1_ack_should_not_discard_a_grant_made_in_the_same_transaction() {
-    let (_, _, _, ack) = race();
-    assert!(
-        !matches!(ack, Output::Session(_)),
-        "acknowledgement accepted over a grant the client never saw"
-    );
+    let Output::Operation(Reply::Applied { receipt, .. }) = &status else {
+        panic!("grant not recoverable: {status:?}");
+    };
+    assert!(format!("{receipt:?}").contains("bob-1"), "{receipt:?}");
 }

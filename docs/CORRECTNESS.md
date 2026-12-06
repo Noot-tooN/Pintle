@@ -61,7 +61,7 @@ snapshot restore, migration or manual edit of authority storage. See
 | ID | Property | Evidence | Was |
 | --- | --- | --- | --- |
 | **SE1** | An attempt that was acknowledged, or whose session expired, never executes again. It fails explicitly. | Multi-actor ([P6](#p6-model-checking)) for acknowledged attempts (no session expires within the bounds); Model; Local (`TestSessionDeterministic`, `TestSessionSDK`) | |
-| **SE2** | Acknowledgement cannot skip an unexecuted or still-pending sequence, and never releases ownership. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestSessionDeterministic`). The core judges "pending" after driving the queue in the same transaction; see finding [P6-1](#p6-1-an-acknowledgement-racing-a-queue-grant-discards-the-grant). | |
+| **SE2** | Acknowledgement cannot skip an unexecuted sequence, or one whose wait was still pending when the acknowledgement arrived, and never releases ownership. An acknowledgement refused this way still lets the queue progress, and the waiter recovers any resulting grant. | Multi-actor ([P6](#p6-model-checking)); Model; Local (`TestSessionDeterministic`); deterministic regression for [P6-1](#p6-1-an-acknowledgement-racing-a-queue-grant-discarded-the-grant-fixed) | |
 | **SE3** | Session capacity always leaves room for the current owner to release. One of 16 session slots and the last of 32 window positions are reserved for that. | Model; Local (`TestSessionDeterministic`); Staging (session limit and release reservation) | I10 |
 
 ## Waiting
@@ -204,18 +204,27 @@ immediate Pending reply followed by a resend of the same attempt. Lease
 capabilities are derived from the stored fence rather than random. Renew is only
 in the nightly run. Singleflight is not modelled.
 
-### P6-1: an acknowledgement racing a queue grant discards the grant
+### P6-1: an acknowledgement racing a queue grant discarded the grant (fixed)
 
 `waiting::apply_with_tokens` drives the queue before it applies an
-acknowledgement. When a waiter acknowledges its still-pending attempt at the
-moment the holder's lease expires, one transaction grants that waiter the lock
-and then trims the grant from its session. The client never received the grant,
-every later status query returns `Acknowledged`, and the lock stays held until
-the lease expires. There is no double grant and fences stay monotonic. Only a
-client that acknowledges an outcome it has not consumed, which the SDK contract
-forbids, can reach it. [`findings.rs`](../crates/model/tests/findings.rs)
-reproduces it deterministically; its ignored test fails until the core either
-refuses such an acknowledgement or keeps the grant recoverable.
+acknowledgement. When a waiter acknowledged its still-pending attempt at the
+moment the holder's lease expired, one transaction granted that waiter the lock
+and then trimmed the grant from its session. The client never received the
+grant, every later status query returned `Acknowledged`, and the lock stayed held
+until the lease expired. There was no double grant and fences stayed monotonic.
+Only a client that acknowledges an outcome it has not consumed, which the SDK
+contract forbids, could reach it.
+
+**Fix, 2026-12-06.** Before driving the queue, the core checks whether the
+acknowledgement (explicit, or piggybacked on another attempt) covers a wait that
+is still pending. If so, it still drives the queue, then refuses the
+acknowledgement with `invalid_argument`. The waiter recovers any grant made in
+that transaction by status or by resending its attempt.
+[`findings.rs`](../crates/model/tests/findings.rs) checks this
+deterministically. The model now treats an acknowledgement covering an entry
+that was pending when it arrived as an SE2 violation: with the fix disabled it
+finds one in 16 steps. The bounded runs and the nightly wait run (24,595,758
+states, 5.6 minutes) pass with the fix.
 
 ### Nightly runs
 

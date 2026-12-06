@@ -67,7 +67,6 @@ fn acknowledging_wait_scenario_holds() {
             "alarm-grant",
             "early-ack-rejected",
             "early-ack-accepted",
-            "ack-discarded-unseen-grant",
         ],
     );
 }
