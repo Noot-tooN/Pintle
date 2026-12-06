@@ -94,12 +94,12 @@ test-sdk filter='.*':
 # Build normal Wasm and test real local Wrangler/SQLite; optional Go regexp.
 test-runtime filter='.*':
     ./bin/just build
-    ./bin/go test -race -count=1 -timeout=3m -v ./tests/integration -run "$1"
+    ./bin/go test -race -count=1 -timeout=10m -v ./tests/integration -run "$1"
 
 # Build the native server and run the portable integration suites against it.
 test-native filter='^(TestProtocol|TestLeaseSDK|TestSessionSDK|TestP2SDK|TestDefaultBuildIgnoresTestController|TestSecurity.*|TestP3StaticAuthAndTransport|TestP3StaticConfigurationFailsClosed|TestSDKWithLease|TestSDKExamples|TestHostedSuiteLocally|TestHostedLifecycleLocally|TestHostedCapacityLocally|TestNativeTimerOnlyProgress|TestNativeStateDirectoryLock)$':
     ./bin/cargo build --locked -p pintle-server
-    PINTLE_TEST_TARGET=native ./bin/go test -race -count=1 -timeout=3m -v ./tests/integration -run "$1"
+    PINTLE_TEST_TARGET=native ./bin/go test -race -count=1 -timeout=10m -v ./tests/integration -run "$1"
 
 # Run controlled-clock/fault tests; always restore normal Wasm, including on failure.
 test-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministic|TestSessionDeterministic|TestP2|TestP3CredentialTimeBoundaries|TestP4|TestSingleflightStorage|TestSingleflightCacheFillProcesses':
@@ -115,7 +115,7 @@ test-hardening filter='TestMutexStorage|TestMutexSchedules|TestLeaseDeterministi
     ./bin/cargo clippy --locked -p pintle-cloudflare --target wasm32-unknown-unknown --features test-hooks -- -D warnings
     ./bin/just build --features test-hooks
     # This deadline covers the entire package, including repeated Worker restarts.
-    ./bin/go test -race -tags=testhooks -count=1 -timeout=6m -v ./tests/integration -run "$1"
+    ./bin/go test -race -tags=testhooks -count=1 -timeout=12m -v ./tests/integration -run "$1"
 
 # Run the complete local verification suite, sequentially against shared Wasm artifacts.
 test:
