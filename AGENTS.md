@@ -6,7 +6,7 @@ This repository is **Pintle**, an open-source distributed coordination platform.
 
 1. [`PROJECT_SPEC.md`](PROJECT_SPEC.md) — vision, accepted architectural choices, strict guarantee boundaries, product roadmap, and current Cloudflare-first strategy.
 2. [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — executable work plan and gates.
-3. [`docs/GUARANTEES.md`](docs/GUARANTEES.md) — target invariants and explicitly *unverified* guarantees.
+3. [`docs/CORRECTNESS.md`](docs/CORRECTNESS.md) — numbered properties, evidence labels, non-guarantees and limits. [`docs/GUARANTEES.md`](docs/GUARANTEES.md) holds the earlier phase-by-phase evidence.
 4. [`docs/TEST_PLAN.md`](docs/TEST_PLAN.md) — evidence requirements.
 5. [`docs/PROTOCOL_DRAFT.md`](docs/PROTOCOL_DRAFT.md) — candidate wire contract, not frozen.
 6. [`docs/REPO_LAYOUT.md`](docs/REPO_LAYOUT.md) — suggested module structure.

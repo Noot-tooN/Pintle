@@ -13,8 +13,9 @@ language with a Pintle SDK.
 | [Singleflight](#singleflight) | Concurrent callers need the same result. | Fetch a catalog entry once for overlapping cache misses. |
 
 **Release status.** Development candidate `rc-2026-11-27.3` includes the lock,
-semaphore and experimental opt-in singleflight. All three have passed bounded
-Cloudflare staging checks. Singleflight was exercised at its 16-waiter limit
+semaphore and experimental opt-in singleflight. The lock and singleflight have
+passed bounded Cloudflare staging checks; the semaphore is tested locally only.
+Singleflight was exercised at its 16-waiter limit
 and across Worker redeploys. [Singleflight staging results](docs/singleflight-staging-results.md)
 The API is unpublished and may change.
 [Release checklist](docs/release-checklist.md)
@@ -167,7 +168,7 @@ cannot check the token can still accept stale work. [PostgreSQL example and obse
 A Cloudflare Worker authenticates each request and routes it to the resource's
 Durable Object. A portable Rust core makes the coordination decisions, and the object
 persists them in SQLite. The server owns the lock and semaphore wait queues.
-[Design](PROJECT_SPEC.md) · [Protocol](docs/PROTOCOL_DRAFT.md) · [Guarantees and limits](docs/GUARANTEES.md)
+[Design](PROJECT_SPEC.md) · [Protocol](docs/PROTOCOL_DRAFT.md) · [Guarantees and limits](docs/CORRECTNESS.md)
 
 Run `./bin/just test` for the full local suite and `./bin/just audit` for the
 online dependency audit. The `chrono` advisory `RUSTSEC-2026-0543` remains

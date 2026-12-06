@@ -143,6 +143,10 @@ P9. New primitives wait until P8 is done.
 
 ## P5 — One correctness report
 
+Started 2026-12-06: the numbered property list, evidence labels, non-guarantees
+and limits are in [CORRECTNESS.md](CORRECTNESS.md). Remaining: per-primitive
+prose, replacing `GUARANTEES.md` and the results files as the entry point.
+
 **Scope:** `docs/CORRECTNESS.md`, a single readable account of what Pintle
 guarantees, what it does not, and the evidence for each claim. It replaces
 phase-by-phase reading of `GUARANTEES.md` and the `*-results.md` files, which
