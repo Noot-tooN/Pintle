@@ -1,0 +1,13 @@
+[package]
+name = "pintle-model"
+description = "Multi-actor model checking of pintle-core (development only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pintle-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+stateright = "=0.31.0"

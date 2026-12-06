@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/auth", "crates/core", "crates/gateway", "crates/server", "crates/cloudflare", "crates/protocol", "tools/proto-gen"]
+members = ["crates/auth", "crates/core", "crates/gateway", "crates/server", "crates/cloudflare", "crates/model", "crates/protocol", "tools/proto-gen"]
 resolver = "2"
 
 [workspace.package]
