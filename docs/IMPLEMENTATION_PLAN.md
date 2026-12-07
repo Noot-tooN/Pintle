@@ -369,6 +369,28 @@ server and Cloudflare under injected faults and check them for linearizability
 (for example with Porcupine). This is Jepsen-style evidence, and it would
 naturally reuse the P8 fault proxy.
 
+**Proposed order.** Changes to protocol behavior land before P8, because P8
+locks in the behavior every SDK must match.
+
+1. **Cloudflare staging run** (after the owner logs in). Check current master on
+   the real platform and add the hosted semaphore test.
+2. **Park `codex/cooldown`.** New primitives wait until P8 is done.
+3. **N3: make NotFound final.** It changes what the status query means, so it
+   must land before P8. Ship it with an ADR, model coverage and a mutation check.
+4. **Page the waiter queue** to raise the 16-waiter and 16-session limits before
+   P8 writes capacity scenarios against them.
+5. **P8 conformance suite:** fault proxy, YAML scenarios, Go adapter.
+6. **Linearizability checking** of recorded histories, reusing the P8 proxy.
+7. **Fencing helpers (N1)**, in parallel with P8. They touch only the Go SDK.
+8. **TypeScript SDK** as the first outside consumer of P8, then a v0.1 release
+   against the [release checklist](release-checklist.md).
+9. **P9 FoundationDB.** Start with an ADR on clocks across several servers
+   (ADR-024 H6). Add N5 (multi-resource acquisition) and N6 (fencing epoch)
+   here.
+10. **P10 PostgreSQL.** If adoption matters more than testing the design, swap
+    P9 and P10: Postgres reaches far more self-hosters.
+11. **Primitives:** leader election, then rate limiting, then idempotency keys.
+
 ## Decisions needing targeted ADR or experiment
 
 - Exact storage atomic interface and sync callback mechanism.
