@@ -326,6 +326,49 @@ order:
 
 Queues and workflow orchestration stay out of scope, as `PROJECT_SPEC.md` states.
 
+## Handover, 2026-12-07
+
+**Done and on master:** P5, P6 (nightly depth-first runs pass on GitHub), P7 and
+the P6-1 fix. CI and the nightly model run are green. **Next phase: P8.**
+
+**Hosted Cloudflare runs are authorized by the owner (2026-12-07)** but blocked
+on setup:
+
+- Wrangler is not logged in. The owner must run `wrangler login` in a browser
+  and provide `CLOUDFLARE_ACCOUNT_ID`.
+- The staging credential expired on 2026-10-28. Mint a fresh scoped, expiring
+  one and upload it with `just staging-secret`. Never extend the old token.
+- The deployed `pintle-staging` Worker predates ADR-023 and needs a redeploy.
+- `tests/hosted` has no semaphore test. Write one so SM3 can move past Local.
+
+Then run the bounded recipes in [staging.md](staging.md) and record the results.
+
+**Open owner decision:** the `codex/cooldown` branch (2 commits, `15a3eeb` and
+`6c7182d`, checked out in the main checkout) predates ADR-023 and the P5–P7
+work. Rebase it onto master, or leave it. Cooldowns are an on-demand primitive
+in the list above.
+
+**Candidate guarantee upgrades.** Each one is PROPOSED and needs an ADR plus
+model coverage before any claim changes in `CORRECTNESS.md`:
+
+- **N3 → guarantee.** A status query that also records the attempt as aborted,
+  so a delayed arrival is rejected and NotFound becomes final within the
+  session window. This is the highest-value item.
+- **N6 → guarantee.** A fencing epoch that rises on restore, so tokens stay
+  monotonic across snapshot restores.
+- **N5, on FDB only.** Atomic multi-resource acquisition through multi-key
+  transactions.
+- **N1, narrowed.** Ship fencing-check helpers for common destinations, such as
+  a Postgres conditional update or S3 conditional writes.
+- **Limits.** Page the waiter queue to raise the 16-waiter and 16-session
+  limits. Revisit the documented case where a client that lost every session
+  while all slots are full cannot release before TTL.
+
+**Evidence beyond the model.** Record operation histories from the native
+server and Cloudflare under injected faults and check them for linearizability
+(for example with Porcupine). This is Jepsen-style evidence, and it would
+naturally reuse the P8 fault proxy.
+
 ## Decisions needing targeted ADR or experiment
 
 - Exact storage atomic interface and sync callback mechanism.
