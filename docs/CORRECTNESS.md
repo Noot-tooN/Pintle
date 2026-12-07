@@ -428,7 +428,8 @@ model, both searches find identical unique state counts for every bounded run,
 and for the deep sessions run. Counterexamples from these runs need not be
 shortest. Measured 2026-12-07 on an 18 GB laptop; every run below is exhaustive
 and found no violation. The [nightly workflow](../.github/workflows/nightly-model.yml)
-runs them daily.
+runs them daily; its first depth-first run on GitHub passed on 2026-12-07 in
+64 minutes, within its 120-minute limit.
 
 | Run | Adds to the bounded run | States | Time | Peak memory |
 | --- | --- | --- | --- | --- |
