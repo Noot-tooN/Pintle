@@ -690,10 +690,19 @@ const _: () = assert!(FILL_TIMEOUT_MS.is_multiple_of(STEP) && RECOVERY_MS.is_mul
 
 /// Explore every reachable state of `config`, breadth first.
 pub fn check(config: Config) -> crate::Report {
-    crate::run_model(FlightModel::new(config), None)
+    crate::run_model(FlightModel::new(config), None, crate::Search::BreadthFirst)
+}
+
+/// Explore every reachable state of `config`, depth first (nightly runs).
+pub fn check_depth_first(config: Config) -> crate::Report {
+    crate::run_model(FlightModel::new(config), None, crate::Search::DepthFirst)
 }
 
 /// Search until `property` has a counterexample, stopping early when found.
 pub fn find(config: Config, property: &'static str) -> crate::Report {
-    crate::run_model(FlightModel::new(config), Some(property))
+    crate::run_model(
+        FlightModel::new(config),
+        Some(property),
+        crate::Search::BreadthFirst,
+    )
 }

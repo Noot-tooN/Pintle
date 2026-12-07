@@ -1854,12 +1854,22 @@ pub struct Report {
 }
 
 fn run(config: Config, stop_at: Option<&'static str>) -> Report {
-    run_model(PintleModel::new(config), stop_at)
+    run_model(PintleModel::new(config), stop_at, Search::BreadthFirst)
 }
 
-/// Run any model breadth first, optionally stopping at the first
+/// How a run explores. Breadth first finds the shortest counterexamples and
+/// suits the bounded CI runs. Depth first visits the same states but keeps only
+/// the current path plus state fingerprints, so the large nightly runs fit in a
+/// standard CI runner's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    BreadthFirst,
+    DepthFirst,
+}
+
+/// Run any model with the given search, optionally stopping at the first
 /// counterexample to `stop_at`.
-fn run_model<M>(model: M, stop_at: Option<&'static str>) -> Report
+fn run_model<M>(model: M, stop_at: Option<&'static str>, search: Search) -> Report
 where
     M: Model + Send + Sync + 'static,
     M::State: Clone + std::fmt::Debug + std::hash::Hash + PartialEq + Send + Sync + 'static,
@@ -1873,7 +1883,19 @@ where
     if let Some(property) = stop_at {
         builder = builder.finish_when(HasDiscoveries::AnyOf([property].into()));
     }
-    let checker = builder.spawn_bfs().join();
+    match search {
+        Search::BreadthFirst => report(builder.spawn_bfs().join(), started),
+        Search::DepthFirst => report(builder.spawn_dfs().join(), started),
+    }
+}
+
+fn report<M, C>(checker: C, started: std::time::Instant) -> Report
+where
+    M: Model,
+    M::State: Clone + std::fmt::Debug + std::hash::Hash + PartialEq,
+    M::Action: Clone + std::fmt::Debug + PartialEq,
+    C: stateright::Checker<M>,
+{
     let discoveries: BTreeMap<&'static str, usize> = checker
         .discoveries()
         .into_iter()
@@ -1899,6 +1921,11 @@ where
 /// Explore every reachable state of `config`, breadth first.
 pub fn check(config: Config) -> Report {
     run(config, None)
+}
+
+/// Explore every reachable state of `config`, depth first (nightly runs).
+pub fn check_depth_first(config: Config) -> Report {
+    run_model(PintleModel::new(config), None, Search::DepthFirst)
 }
 
 /// Search until `property` has a counterexample, stopping early when found.

@@ -420,21 +420,26 @@ states, 5.6 minutes) pass with the fix.
 ### Nightly runs
 
 `./bin/just test-model-deep` enables the faults that the bounded runs split
-apart. Measured 2026-12-06 on an 18 GB laptop; every run below is exhaustive
+apart. These runs search depth first, which visits the same states as breadth
+first but keeps only the current path and state fingerprints in memory.
+Breadth-first nightly runs peaked near 11 GB, and the first nightly workflow run
+on GitHub's 16 GB Linux runner lost its runner after 53 minutes. On the current
+model, both searches find identical unique state counts for every bounded run,
+and for the deep sessions run. Counterexamples from these runs need not be
+shortest. Measured 2026-12-07 on an 18 GB laptop; every run below is exhaustive
 and found no violation. The [nightly workflow](../.github/workflows/nightly-model.yml)
-runs them on GitHub's standard Linux runner, which has 16 GB; the largest run
-peaks near 11 GB here. That workflow is unverified until it has run on GitHub.
+runs them daily.
 
 | Run | Adds to the bounded run | States | Time | Peak memory |
 | --- | --- | --- | --- | --- |
-| Lock | duplicate, acknowledgements, early acknowledgement | 22,518,558 | 7.3 min | 8.4 GB |
-| Renewing lock | Renew before Release, TTL 200 ms, 300 ms horizon | 5,690,812 | 48 s | 5.2 GB |
-| Wait | early acknowledgement with cancellation and regression | 24,731,417 | 6.4 min | 9.4 GB |
-| Semaphore | duplicate | 10,025,799 | 2.1 min | 9.8 GB |
-| Queue | waiter cancellation | 5,989,481 | 1.5 min | 8.8 GB |
-| Semaphore queue | waiter cancellation | 8,319,640 | 3.8 min | 9.6 GB |
-| Sessions | a lost message | 1,043,933 | 10 s | 1.3 GB |
-| Singleflight | duplicate (join, complete or cancel) | 12,001,590 | 32 s | 7.2 GB |
+| Lock | duplicate, acknowledgements, early acknowledgement | 22,518,558 | 3.4 min | 1.9 GB |
+| Renewing lock | Renew before Release, TTL 200 ms, 300 ms horizon | 5,690,812 | 56 s | 0.4 GB |
+| Wait | early acknowledgement with cancellation and regression | 25,090,989 | 3.2 min | 1.0 GB |
+| Semaphore | duplicate | 10,025,799 | 2.2 min | 0.8 GB |
+| Queue | waiter cancellation | 5,989,481 | 1.5 min | 0.6 GB |
+| Semaphore queue | waiter cancellation | 8,319,640 | 2.5 min | 0.6 GB |
+| Sessions | a lost message | 1,043,933 | 11 s | 0.1 GB |
+| Singleflight | duplicate (join, complete or cancel) | 12,001,590 | 22 s | 0.3 GB |
 
 Some combinations stayed out of the nightly set because they did not finish in
 5 to 10 minutes here: a clock regression in the queue run, duplicates in the

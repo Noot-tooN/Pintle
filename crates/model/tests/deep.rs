@@ -1,9 +1,9 @@
 //! Nightly multi-actor checks with every fault budget enabled together.
 //! Run with `./bin/just test-model-deep`; each takes minutes.
-use pintle_model::{Config, Scenario, check, flight};
+use pintle_model::{Config, Scenario, check_depth_first, flight};
 
 fn passes(label: &str, config: Config) {
-    let report = check(config);
+    let report = check_depth_first(config);
     println!("{label}: {report:?}");
     assert!(
         report.discoveries.is_empty(),
@@ -60,7 +60,7 @@ fn deep_sessions() {
 #[test]
 #[ignore = "nightly"]
 fn deep_singleflight() {
-    let report = flight::check(flight::Config::deep());
+    let report = flight::check_depth_first(flight::Config::deep());
     println!("deep singleflight: {report:?}");
     assert!(report.discoveries.is_empty(), "{:?}", report.discoveries);
 }
